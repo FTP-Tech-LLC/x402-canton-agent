@@ -21,10 +21,11 @@
  *    unfilled trade returns
  *    the input either way.
  */
-import { RelayClient } from "./relay-client.js";
+import { RelayClient, isOutcomeUnknownError } from "./relay-client.js";
 import { readSignerFromWallet } from "./keys.js";
 import { withdraw } from "./withdraw.js";
-import { selfProvisionRegistryPreapproval, claimAll } from "./tx.js";
+import { selfProvisionPreapproval, selfProvisionRegistryPreapproval, claimAll } from "./tx.js";
+import { resolveTrustedDsoParty } from "./trusted-dso.js";
 import { resolveHashBinding } from "./hash-binding.js";
 import { loadWallet, type AgentWallet } from "./store.js";
 import type { HashBindingOptions } from "./verify-prepared.js";
@@ -70,6 +71,10 @@ export interface SwapTicket {
   /** The instrument expected back (null = CC). */
   outInstrument: SwapInstrument;
 }
+
+/** Lifetime of a CC TransferPreapproval that a Cantex sale for CC creates, in
+ *  days. The `preapproval` command defaults to the same. */
+export const CC_PREAPPROVAL_DAYS = 30;
 
 /** The Cantex Connect swap party (client-trusted constant; env-overridable). Funds
  *  can only ever be sent here for a Cantex swap, so a compromised endpoint cannot
@@ -148,6 +153,8 @@ const KNOWN_CC_POOL_ORDER: Readonly<Record<string, readonly [string, string]>> =
   ceth: ["CC", "cETH"],
   exag: ["CC", "eXAG"],
   exau: ["CC", "eXAU"],
+  trkxrwa: ["CC", "TRKXRWA"],
+  handl: ["CC", "HANDL"],
   cbtc: ["CBTC", "CC"],
 };
 
@@ -272,6 +279,114 @@ export function parseTradecraftQuote(body: unknown): number {
 /** Fetch a live quote from Tradecraft's public REST and build a ticket locally
  *  (the `--no-fee` / test path). The fee path gets its ticket from the
  *  facilitator /swap endpoint instead. */
+/**
+ * Refuse a Tradecraft pool that does not trade exactly the two instruments this
+ * wallet means. A symbol names no token on its own: two registrars can issue
+ * the same one (both onRails' cSOL and another registrar's are "cSOL"), and the
+ * pool party `tc-swp_{A}-{B}::<amm>` is built from symbols alone. The pool's
+ * AMM data (`/v1/disclosures`) names its instruments by admin and id, so a swap
+ * checks it before sending the input, and the ticket path checks it before
+ * paying for a ticket.
+ *
+ * Throws on a mismatch, on a pair Tradecraft says it has no pool for, and on an
+ * answer without both instruments. When Tradecraft cannot be reached (5xx after
+ * the retries, or a network error), a pair from the fallback table passes
+ * unverified (each was checked to trade one registrar's token), and any other
+ * pair throws. Nothing has moved at that point either way.
+ */
+/** How long the pool check waits for Tradecraft per request. */
+const POOL_CHECK_TIMEOUT_MS = 15_000;
+
+export async function assertTradecraftPoolInstruments(opts: {
+  tradecraftApi: string;
+  inSymbol: string;
+  outSymbol: string;
+  inInstrument: SwapInstrument;
+  outInstrument: SwapInstrument;
+  /** The network's DSO: a CC leg must then be Amulet under it. Without one only
+   *  the CC leg's id is checked. */
+  dsoParty?: string | undefined;
+  fetchImpl?: typeof globalThis.fetch;
+  /** Tries on a 5xx. Default 4. */
+  attempts?: number | undefined;
+}): Promise<"verified" | "unverified"> {
+  const f = opts.fetchImpl ?? globalThis.fetch;
+  const base = opts.tradecraftApi.replace(/\/$/, "");
+  const path =
+    `/v1/disclosures/${encodeURIComponent(opts.inSymbol)}/${encodeURIComponent(opts.outSymbol)}`;
+  const pair = `${opts.inSymbol}/${opts.outSymbol}`;
+  const other =
+    opts.inSymbol === "CC" ? opts.outSymbol : opts.outSymbol === "CC" ? opts.inSymbol : undefined;
+  const unreachable = (why: string): "unverified" => {
+    if (other !== undefined && knownCcPoolOrder(other) !== undefined) return "unverified";
+    throw new Error(
+      `swap: could not read which tokens the Tradecraft ${pair} pool trades (${why}) — refusing to send`
+    );
+  };
+  const attempts = opts.attempts ?? 4;
+  let body: unknown;
+  for (let i = 0; ; i++) {
+    let res: Response;
+    try {
+      res = await f(`${base}${path}`, {
+        headers: { "user-agent": "canton-agent-wallet", accept: "application/json" },
+        signal: AbortSignal.timeout(POOL_CHECK_TIMEOUT_MS),
+      });
+    } catch (e) {
+      // A network error, a timeout or an aborted request: no retry, as for the quote.
+      return unreachable(e instanceof Error ? e.message : String(e));
+    }
+    if (res.ok) {
+      try {
+        body = await res.json();
+      } catch {
+        return unreachable("an answer that is not JSON");
+      }
+      break;
+    }
+    if (res.status >= 500 && i < attempts - 1) {
+      await new Promise((r) => setTimeout(r, 1500));
+      continue;
+    }
+    // 404 is Tradecraft saying there is no such pool. A rate limit or an outage
+    // is Tradecraft being unreachable; any other refusal is not an answer.
+    if (res.status === 404) {
+      throw new Error(`swap: Tradecraft has no ${pair} pool (HTTP 404) — refusing to send`);
+    }
+    if (res.status === 429 || res.status >= 500) return unreachable(`HTTP ${res.status}`);
+    throw new Error(`swap: Tradecraft refused the ${pair} pool check (HTTP ${res.status}) — refusing to send`);
+  }
+  const leg = (x: unknown): { admin: string; id: string } | undefined => {
+    const o = x as { admin?: unknown; id?: unknown } | undefined;
+    return typeof o?.admin === "string" && typeof o?.id === "string" ? { admin: o.admin, id: o.id } : undefined;
+  };
+  const amm = (body as { amm_data?: { instrument1?: unknown; instrument2?: unknown } } | undefined)?.amm_data;
+  const p1 = leg(amm?.instrument1);
+  const p2 = leg(amm?.instrument2);
+  if (!p1 || !p2) {
+    throw new Error(`swap: Tradecraft did not say which tokens the ${pair} pool trades — refusing to send`);
+  }
+  const want = (i: SwapInstrument): { admin?: string; id: string } =>
+    i ?? (opts.dsoParty ? { admin: opts.dsoParty, id: "Amulet" } : { id: "Amulet" });
+  const wIn = want(opts.inInstrument);
+  const wOut = want(opts.outInstrument);
+  const is = (have: { admin: string; id: string }, w: { admin?: string; id: string }): boolean =>
+    have.id === w.id && (w.admin === undefined || have.admin === w.admin);
+  if (!((is(p1, wIn) && is(p2, wOut)) || (is(p1, wOut) && is(p2, wIn)))) {
+    // Name only what differs: the legs this wallet means that the pool lacks,
+    // and the pool's legs this wallet does not mean.
+    const name = (w: { admin?: string; id: string }) => (w.admin ? `${w.id} from ${w.admin}` : w.id);
+    const extra = [p1, p2].filter((p) => !is(p, wIn) && !is(p, wOut));
+    const missing = [wIn, wOut].filter((w) => !is(p1, w) && !is(p2, w));
+    throw new Error(
+      `swap: the Tradecraft ${pair} pool trades ${(extra.length > 0 ? extra : [p1, p2]).map(name).join(" and ")}, ` +
+        `not the ${(missing.length > 0 ? missing : [wIn, wOut]).map(name).join(" and ")} this wallet means — refusing to send. ` +
+        `Cantex may trade this token: name the cantex venue (50 CC or more)`
+    );
+  }
+  return "verified";
+}
+
 export async function buildLocalTicket(opts: {
   tradecraftApi: string;
   ammCid: string;
@@ -283,6 +398,9 @@ export async function buildLocalTicket(opts: {
   slippagePct: number;
   inInstrument: SwapInstrument;
   outInstrument: SwapInstrument;
+  /** The network's DSO, so the pool's Canton Coin leg is checked too. Without
+   *  it only the registry legs are checked. */
+  dsoParty?: string | undefined;
   fetchImpl?: typeof globalThis.fetch;
   /** Retries for a transient Tradecraft 5xx on the pools/quote fetch. Default 4. */
   quoteAttempts?: number;
@@ -342,6 +460,19 @@ export async function buildLocalTicket(opts: {
     return { token1, token2, poolsUp: true };
   };
   const { token1, token2, poolsUp } = await resolvePair();
+
+  // The pool party is derived from symbols only, so the pool's own AMM data must
+  // name the instruments this wallet means before anything is sent.
+  await assertTradecraftPoolInstruments({
+    tradecraftApi: opts.tradecraftApi,
+    inSymbol: opts.inSymbol,
+    outSymbol: opts.outSymbol,
+    inInstrument: opts.inInstrument,
+    outInstrument: opts.outInstrument,
+    dsoParty: opts.dsoParty,
+    fetchImpl: f,
+    attempts: opts.quoteAttempts,
+  });
 
   // The quote is directional and only informs the slippage minimum + display. When
   // /pools is down the quote endpoint is down too, so skip it and market-fill (no
@@ -448,7 +579,10 @@ export async function buildCantexTicket(opts: {
         `(${lastTransient.slice(0, 120)}) — try again shortly or use --venue tradecraft`
     );
   }
-  const body = (await res.json()) as { memo?: unknown; returned?: { amount?: unknown } };
+  const body = (await res.json()) as {
+    memo?: unknown;
+    returned?: { amount?: unknown; instrument_id?: unknown; instrument_admin?: unknown };
+  };
   if (typeof body?.memo !== "string" || typeof body?.returned?.amount !== "string") {
     throw new Error(`swap: unexpected Cantex Connect quote response ${JSON.stringify(body)}`);
   }
@@ -459,6 +593,16 @@ export async function buildCantexTicket(opts: {
   // The quote memo drives what Cantex buys — assert it identifies our requested
   // output (defense in depth even on this direct/TLS path).
   assertMemoMatchesOutput(body.memo, opts.outSymbol, opts.outInstrument, "Cantex");
+  // The memo names only a symbol, and Cantex answers a symbol it routes elsewhere
+  // with a quote for another token (seen live: cSOL from a registrar it does not
+  // list came back as a USDCx route, memo "cSOL"). The quote's own `returned`
+  // instrument must be the one we asked for.
+  if (body.returned.instrument_id !== outCx.id || body.returned.instrument_admin !== outCx.admin) {
+    throw new Error(
+      `swap: Cantex would deliver ${String(body.returned.instrument_id)} from ` +
+        `${String(body.returned.instrument_admin)}, not ${outCx.id} from ${outCx.admin} — refusing to send`
+    );
+  }
   return {
     venue: "cantex",
     poolParty: opts.cantexParty,
@@ -676,6 +820,16 @@ export async function fetchTicketFromEndpoint(opts: {
     throw new Error(`swap: endpoint ${base}/swap failed (HTTP ${res.status}) ${text.slice(0, 200)}`);
   }
   const ticket = parseEndpointTicket(await res.json());
+  // The venue was chosen here, and the checks before the fee (the Tradecraft
+  // pool check, the Cantex preapproval check) ran for it. A ticket for the
+  // other venue skipped them, so it is refused.
+  const asked: SwapVenue = opts.venue ?? "cantex";
+  const got: SwapVenue = ticket.venue ?? "tradecraft";
+  if (got !== asked) {
+    throw new Error(
+      `swap: the endpoint answered a ${asked} request with a ${got} ticket — refusing`
+    );
+  }
   assertTicketMatchesIntent(ticket, {
     inCanon: opts.inSymbol,
     outCanon: opts.outSymbol,
@@ -700,9 +854,10 @@ export interface ExecuteSwapOpts {
    * REQUIRED for a registry output: a Tradecraft pool holds no preapproval for the
    * payer and does not create a return offer, so without our preapproval the pool
    * keeps the swapped-out asset (the trade does not complete on our side). Defaults
-   * to ON for a registry output (`outInstrument` set) and is a no-op for a CC
-   * output (Amulet needs none). Set false only to skip it deliberately (e.g. the
-   * preapproval already exists, or a test).
+   * to ON for a registry output (`outInstrument` set). For a Cantex sale for CC
+   * it covers the wallet's CC preapproval, which Cantex needs to pay out (see
+   * ensureCantexCcPreapproval); a Tradecraft CC output needs none. Set false only
+   * to skip both deliberately (e.g. the preapproval already exists, or a test).
    */
   preapproveOutput?: boolean;
   /**
@@ -724,6 +879,11 @@ export interface ExecuteSwapOpts {
 export interface SwapResult {
   /** updateId of the input transfer we sent to the pool. */
   sentUpdateId: string;
+  /** Set when this swap created the wallet's CC TransferPreapproval (a Cantex
+   *  sale for CC needs one). `feeCC` is the drop in the CC balance across the
+   *  creation: the prepaid holding fee, which callers that keep a spend ledger
+   *  book as outbound. Absent when a balance read failed, so the fee is unknown. */
+  ccPreapproval?: CcPreapprovalMade;
   /** How many returning transfers we claimed DURING the wait (0 if the pool
    *  settled directly to our preapproval, or nothing arrived within the window).
    *  Offers already pending BEFORE the swap are claimed into the baseline
@@ -779,6 +939,156 @@ const defaultSleep = (ms: number): Promise<void> =>
  * input to the pool with the minimum in meta, (3) claim the returning transfer if
  * it arrives as an offer rather than settling directly.
  */
+/** A CC TransferPreapproval this wallet created for a Cantex sale. */
+export interface CcPreapprovalMade {
+  updateId: string;
+  /** The CC balance drop across the creation; absent when it could not be read. */
+  feeCC?: string;
+  expiresAt: string;
+}
+
+/** A preapproval that lapses within this margin is renewed before a Cantex sale. */
+const CC_PREAPPROVAL_MARGIN_MS = 60 * 60 * 1000;
+
+/**
+ * What a Cantex sale for CC does with the relay's CC preapproval status:
+ * `ok` = a live one that outlasts the margin, `create` = none, or one that
+ * lapsed or lapses within the margin, `unknown` = the relay could not tell
+ * (status null, no expiry, or Scan unreadable). Creating one is not idempotent
+ * (another fee, another live preapproval), so only a status actually read may
+ * lead to one, as for the `preapproval` command (amuletPreapprovalPlan).
+ */
+export function cantexCcPreapprovalPlan(
+  status: {
+    hasPreapproval: boolean | null;
+    expiresAt?: string | undefined;
+    expired?: boolean | undefined;
+    expiryNote?: string | undefined;
+  },
+  nowMs: number = Date.now()
+): "ok" | "create" | "unknown" {
+  if (status.hasPreapproval === false || status.expired === true) return "create";
+  if (status.hasPreapproval !== true || status.expiryNote !== undefined) return "unknown";
+  const until = status.expiresAt !== undefined ? Date.parse(status.expiresAt) : NaN;
+  if (!Number.isFinite(until)) return "unknown";
+  return until > nowMs + CC_PREAPPROVAL_MARGIN_MS ? "ok" : "create";
+}
+
+/** Read the CC preapproval status a Cantex sale for CC depends on, and refuse
+ *  when it cannot be read or the network has no trusted DSO. Free, so the
+ *  paid-ticket path runs it before buying the ticket. */
+export async function checkCantexCcPreapproval(
+  relay: RelayClient,
+  wallet: AgentWallet
+): Promise<{ dso: string; plan: "ok" | "create" }> {
+  const dso = resolveTrustedDsoParty(process.env, wallet.network);
+  if (dso === undefined) {
+    throw new Error(
+      `swap: no trusted DSO party for ${wallet.network}, so the CC preapproval Cantex needs cannot be checked. ` +
+        `The swap input was not sent`
+    );
+  }
+  const status = await relay.preapprovalStatus(wallet.party, dso);
+  const plan = cantexCcPreapprovalPlan(status);
+  if (plan === "create") {
+    // Creating one spends an Amulet input (even at a zero fee), so a wallet
+    // with no CC cannot. Said here, before anything is paid or sent; a failed
+    // balance read leaves it to the creation, which then says why.
+    const cc = await relay.balance(wallet.party).then((b) => b.cc, () => undefined);
+    if (cc !== undefined && /^0+(\.0+)?$/.test(cc)) {
+      throw new Error(
+        "swap: Cantex pays CC only to a wallet with a CC TransferPreapproval, and this wallet has none and no CC to create one. " +
+          "The swap input was not sent. Sell on Tradecraft (venue tradecraft) if it has a pool for this token, " +
+          "or send the wallet a little CC first"
+      );
+    }
+  }
+  if (plan === "unknown") {
+    const why = status.expiryNote ?? status.note ?? "no expiry in the relay's answer";
+    throw new Error(
+      `swap: Cantex pays CC only to a wallet with a CC TransferPreapproval, and this wallet's could not be confirmed (${why}). ` +
+        "The swap input was not sent. Check it with `canton-agent-wallet preapproval --status` and create one with " +
+        "`canton-agent-wallet preapproval` if it is missing, or sell on Tradecraft (venue tradecraft) if it has a pool for this token"
+    );
+  }
+  return { dso, plan };
+}
+
+/**
+ * Make sure the wallet holds the CC TransferPreapproval Cantex needs to pay out
+ * a sale for CC. Without one Cantex leaves the sale untaken until the offer
+ * expires (MainNet, 29.11: a BETH sale sat 10 minutes, and filled at once after
+ * the preapproval). Creates one for CC_PREAPPROVAL_DAYS when there is none or it
+ * is about to lapse; returns it, with the CC it cost, or undefined when a live
+ * one exists. Throws before anything is sent when the status cannot be read or
+ * the creation fails.
+ */
+/** How long a swap waits for the relay to show a preapproval it just created. */
+const CC_PREAPPROVAL_SEEN_WAIT_MS = 45_000;
+const CC_PREAPPROVAL_SEEN_POLL_MS = 3_000;
+
+export async function ensureCantexCcPreapproval(
+  relay: RelayClient,
+  wallet: AgentWallet,
+  opts: { hashBinding?: HashBindingOptions; sleep?: (ms: number) => Promise<void> } = {}
+): Promise<CcPreapprovalMade | undefined> {
+  const { dso, plan } = await checkCantexCcPreapproval(relay, wallet);
+  if (plan === "ok") return undefined;
+  const expiresAt = new Date(Date.now() + CC_PREAPPROVAL_DAYS * 24 * 3600 * 1000).toISOString();
+  // The fee is the network's preapproval fee (0 CC on MainNet, 29.11), measured.
+  const readCc = async (): Promise<bigint | undefined> => {
+    try {
+      return BigInt(decimalToAtomicCC((await relay.balance(wallet.party)).cc));
+    } catch {
+      return undefined;
+    }
+  };
+  const before = await readCc();
+  let updateId: string;
+  try {
+    ({ updateId } = await selfProvisionPreapproval(relay, wallet, {
+      ...(opts.hashBinding ? { hashBinding: opts.hashBinding } : {}),
+      dso,
+      expiresAt,
+    }));
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (isOutcomeUnknownError(e)) {
+      throw new Error(
+        `swap: the CC preapproval Cantex needs may or may not have been created (${msg}). The swap input was not sent. ` +
+          "Check `canton-agent-wallet preapproval --status` in a minute before retrying, so a second one is not created",
+        { cause: e }
+      );
+    }
+    throw new Error(
+      `swap: Cantex pays CC only to a wallet with a CC TransferPreapproval, and creating one failed (${msg}). ` +
+        "The swap input was not sent. Create one with `canton-agent-wallet preapproval` and retry, " +
+        "or sell on Tradecraft (venue tradecraft) if it has a pool for this token",
+      { cause: e }
+    );
+  }
+  const after = before !== undefined ? await readCc() : undefined;
+  // The relay answers from Scan, which lags the ledger by up to about a minute.
+  // Until it shows the new preapproval, the next swap would read "none" and
+  // create (and prepay) another one, so wait for it, within a bound; the sale
+  // itself does not depend on it (Cantex filled one sent seconds after).
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let waited = 0; waited < CC_PREAPPROVAL_SEEN_WAIT_MS; waited += CC_PREAPPROVAL_SEEN_POLL_MS) {
+    const seen = await relay
+      .preapprovalStatus(wallet.party, dso)
+      .then((s) => cantexCcPreapprovalPlan(s) === "ok", () => false);
+    if (seen) break;
+    await sleep(CC_PREAPPROVAL_SEEN_POLL_MS);
+  }
+  return {
+    updateId,
+    expiresAt,
+    ...(before !== undefined && after !== undefined
+      ? { feeCC: before > after ? atomicToDecimalCC((before - after).toString()) : "0" }
+      : {}),
+  };
+}
+
 export async function executeSwap(opts: ExecuteSwapOpts): Promise<SwapResult> {
   const wallet = opts.wallet ?? loadWallet();
   if (!wallet) throw new Error("no wallet — run `create` first");
@@ -804,6 +1114,11 @@ export async function executeSwap(opts: ExecuteSwapOpts): Promise<SwapResult> {
       });
     }
   }
+  // Cantex pays CC out only to a wallet with a CC TransferPreapproval.
+  const ccPreapprovalMade =
+    wantPreapprove && ticket.venue === "cantex" && ticket.outInstrument === null
+      ? await ensureCantexCcPreapproval(relay, wallet, { hashBinding, ...(opts.sleep ? { sleep: opts.sleep } : {}) })
+      : undefined;
 
   // Baseline the OUTPUT balance BEFORE sending, so we can detect the counter-asset
   // arriving — whether the pool delivers it DIRECTLY to our preapproval (registry
@@ -983,6 +1298,7 @@ export async function executeSwap(opts: ExecuteSwapOpts): Promise<SwapResult> {
 
   return {
     sentUpdateId: sent.updateId,
+    ...(ccPreapprovalMade ? { ccPreapproval: ccPreapprovalMade } : {}),
     claimed: claimedUpdateIds.length,
     claimedUpdateIds,
     ...(delivered !== undefined ? { delivered } : {}),

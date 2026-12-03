@@ -1,5 +1,100 @@
 # @ftptech/canton-agent-wallet
 
+## 2.13.0
+
+### Minor Changes
+
+- `canton-agent-wallet rehost sign`: checks one hosting proposal of the wallet's party and signs it with the
+  party's key. Three shapes: `add` (one new host with the onboarding flag), `final` (an explicit final host set
+  and removed list) and `abort` (removes the one host still onboarding). You type the party's current hosts and
+  threshold; two readings of the current mapping and the proposal must match them. The summary, the diff and the
+  hash are printed before the key is used. The key comes from `wallet.json` or `--key-file` (a PEM, the
+  hosted-MCP account-page export or a JSON export). Topology v30 and v31 are read. It refuses non-canonical
+  proposal bytes, a non-canonical uid, readings that differ, a host added or dropped unnamed, SUBMISSION, a
+  threshold outside 1..the confirming hosts, changed party keys and a wrong serial.
+- `import` restores a wallet whose party already exists on the relay's node, whoever hosts it: it signs nothing
+  and does not check that party's hosting. Creating a new party keeps the strict MainNet check.
+
+## 2.12.0
+
+### Minor Changes
+
+- Onboarding accepts a second hosting for a new wallet: the party hosted on exactly three participants
+  (`FTP-validator-2`, `nodejumper-main-1`, `qasara-validator-1`, pinned in `COVALIDATED_HOSTING_MAINNET`),
+  every one only confirming, confirmation threshold 2.
+- On `canton:mainnet` the wallet signs an onboarding only for that trio or for the relay's own participant
+  alone (threshold 1, permission confirmation, no onboarding flag). Any other host, an extra or repeated
+  host, another permission, the onboarding flag, or another threshold is refused before anything is signed.
+  Other networks keep the old check.
+- `create` asks for the trio with `capabilities: ["covalidation-v1:<hash of the pinned set>"]`; a relay
+  with another host set, or none, answers the normal single host. When the verified topology is the trio
+  the wallet sends `covalidation: true` in finalize and requires the relay's `covalidation: true` in the
+  answer; without it the wallet is not saved as ready.
+- The key, party and signed bundle are written to `wallet.json` (`pendingOnboarding`) before finalize is
+  sent, and cleared when the relay confirms. A wallet in that state is finished by the next `create` or any
+  other command: it asks `GET /v1/wallet/onboard/status?party=`, and if the party is not active sends the
+  stored bundle again, or prepares a fresh one on `409 covalidation_unknown_bundle`. `loadWallet` throws
+  `PendingOnboardingError` for such a wallet. `ensureWallet` takes a `pendingStore` for a service that
+  keeps keys elsewhere.
+- A finalize answered `503 covalidation_pending` is sent again per `Retry-After` (at most 30 s a wait, 6
+  sends), a `429` after a `503` too.
+- The hosting check is MainNet-strict unless the caller itself names another network (`--network`,
+  `CANTON_AGENT_NETWORK`, or an MCP's configured network); what the relay says about its network never
+  loosens it, and a caller-named network the relay contradicts is refused before signing. The decision is
+  kept in `pendingOnboarding` and used on resume and re-prepare.
+- `FTP-validator-1` is a second MainNet single host (same permission and fields), so the relay can fail
+  over between nodes without a wallet release.
+- A `409 covalidation_disabled` (the relay's kill switch) is handled like `covalidation_unknown_bundle`:
+  one fresh prepare, same key and party; the single-host bundle then finishes with no echo needed.
+- Before each finalize repeat the wallet asks `GET /v1/wallet/onboard/status`; active means done.
+- `create` that ends pending prints one plain line and exits 1.
+- A `409 party_hosted_elsewhere` (the relay's participant has the party but it lives on another
+  participant) is final, with a plain message; the key is kept.
+- A caller-named non-MainNet network that the relay's `/supported` cannot confirm is refused.
+- **TestNet CLI users:** the CLI no longer loosens the hosting check because a relay says it is on
+  TestNet. Pass `--network canton:testnet` or set `CANTON_AGENT_NETWORK=canton:testnet`.
+- The README no longer promises a starter grant: it has been off since 30 November.
+
+## 2.11.0
+
+### Minor Changes
+
+- HANDL (HandlPay): a DA Registry Utility token, admin `handl-issuer::12207ac1…`. Preapproval, transfers,
+  x402 payments and swaps: Cantex, Tradecraft pools (CC/HANDL and token pairs such as HANDL/USDXLR) and
+  queued mode. Tradecraft's minimum input for HANDL is 100.
+
+## 2.10.0
+
+### Minor Changes
+
+- Three more registry tokens: TRKXRWA (Trakx), BETH and cSOL. cSOL is the one onRails lists for MainNet,
+  `rails-csol::1220422e…`; its transfers also name onRails' provider party, which is trusted for this
+  registrar only.
+- A token sold for CC on Cantex: Cantex pays CC only to a wallet with a CC TransferPreapproval, so
+  `swap` creates one first (30 days), renews one that lapses within an hour, and waits until the
+  relay shows it. When the status cannot be read, or the wallet has no CC to create one, it refuses
+  before anything is sent, and before a ticket is bought. The result reports a created preapproval as
+  `ccPreapproval`, with the CC it cost.
+- Before a Tradecraft swap sends anything or buys a ticket, the wallet checks the pool's tokens in
+  `/v1/disclosures` and refuses a pool that trades another issuer's token of the same name (Tradecraft's
+  CC/cSOL pool today). A Cantex quote must return the requested token, and a ticket from the endpoint
+  must be for the venue asked for.
+- `auto` also quotes Cantex for a token input, and leaves Cantex out of a sale for CC when the
+  preapproval check refuses. With no venue named, a token input still goes to Tradecraft.
+- Uses `@ftptech/x402-canton-core` 1.9.3, which trusts Tradecraft 1.3.22 for queued withdrawals.
+
+## 2.9.0
+
+### Minor Changes
+
+- `create --hint <name>` names a new party `<name>::<fingerprint>` instead of `agent::…`. A home that
+  already holds a wallet under another name refuses it. `import --hint <name>` restores such a wallet,
+  and `export` prints the party id and the restore command next to the key.
+- Onboarding refuses a relay answer whose party name is not the one the wallet asked for.
+- `withdraw --memo <text>` sets the transfer reason (`splice.lfdecentralizedtrust.org/reason`), where
+  exchanges read a deposit tag. The memo is part of what the wallet verifies before signing. An empty
+  memo, one that starts with `-`, spaces at either end and control or invisible characters are refused.
+
 ## 2.8.2
 
 ### Patch Changes
@@ -187,7 +282,7 @@
 ### Patch Changes
 
 - CBTC transfers sign again. On 2026-10-14 BitSafe replaced CBTC's reward
-  beneficiary (`cbtc-beneficiary` → `cbtc-beneficiary-2`) in its
+  beneficiary (`cbtc-beneficiary` with `cbtc-beneficiary-2`) in its
   `InstrumentConfiguration`, and verify-before-sign refused every CBTC transfer
   (pay, withdraw, swap, merge) as naming an unexpected party. With
   `@ftptech/x402-canton-core` 1.3.1 the pinned registrar's own configuration is
@@ -317,13 +412,13 @@
   `resolveSwapTicket`, `swapFloorNotes`, `parseSwapVenue`, `parseSlippagePct`,
   `executeSwap`, `SWAP_MAX_FEE_CC`, the Cantex constants. The CLI `swap`
   command runs on it unchanged (same venues, fallbacks, minimums, receiver
-  pins), and the MCP server's new `swap` tool runs on the same code — one
+  pins), and the MCP server's new `swap` tool runs on the same code: one
   router, so a routing rule cannot drift between the two. Advisory lines
   (`auto:` comparison, fallback taken, minimum not met, what bounds the fill)
   come back as structured `notes` for callers that do not own the terminal.
 - `executeSwap` notices a CC input coming BACK. A venue that will not fill
-  the trade (Tradecraft, below its minimum) hands the CC back — directly,
-  to a wallet holding a CC preapproval — which the output watch could not
+  the trade (Tradecraft, below its minimum) hands the CC back (directly,
+  to a wallet holding a CC preapproval), which the output watch could not
   see, so the wait ran its full window and reported "not received yet".
   The CC balance standing back at its pre-send level (from the second tick
   on) now ends the wait early with `inputReturned: true`, and `swap` says
@@ -353,7 +448,7 @@
 - Registry-token sends sign again. Since the registry-utility 0.14.4 bundle
   every USDCx/CBTC/USDXLR/cETH transfer carries an `EventLog_HoldingsChange`
   accounting node on the registrar's Holding, and verify-before-sign refused
-  it ("unexpected exercise(s)"): withdrawals, token→CC swaps and token x402
+  it ("unexpected exercise(s)"): withdrawals, token-to-CC swaps and token x402
   payments all stopped. The node is admitted (it is a leaf: no creates,
   archives or nested exercises; everything money-relevant stays pinned).
   Ships @ftptech/x402-canton-core 1.2.1.
@@ -386,7 +481,7 @@
 
 - Venue attribution (`CANTON_AGENT_VENUE_KEY` + `CANTON_AGENT_VENUE_TAG`, off by
   default): the wallet stamps the configured `<name>/venue` key into the metadata
-  of every outbound CIP-56 registry-token transfer it authors — swap-sell,
+  of every outbound CIP-56 registry-token transfer it authors: swap-sell,
   withdraw, and x402 pay (the facilitator merges the client-sent tag into the
   prepared transfer, bounded and validated, with `x402.memo` always last). A
   key/tag the relay would reject is refused at the source with a stderr warning
@@ -395,7 +490,7 @@
   offers are claimed into the baseline pre-send, arrival requires the balance
   rise to reach the ticket minimum (a sub-minimum rise is reported separately,
   never as the fill), locked holdings are excluded from the read, and a relay
-  error during the wait degrades to a missed poll — the sent `updateId` is never
+  error during the wait degrades to a missed poll; the sent `updateId` is never
   lost. `--no-wait` returns as soon as the input is sent.
 
 ## 1.3.1
@@ -403,7 +498,7 @@
 ### Patch Changes
 
 - Docs: `swap` is now listed in the CLI usage string and the README, along with
-  the guards that shipped with it — `--max-fee` (the ceiling on what the
+  the guards that shipped with it: `--max-fee` (the ceiling on what the
   untrusted swap endpoint may charge), `--swap-merchant` (pin the fee payee) and
   `--no-preapprove`. Corrects the description of `--direct`, which queries
   Tradecraft live rather than replaying a snapshot shipped in the release, and
@@ -435,9 +530,9 @@
 
 - `pay --asset <symbol>` (CLI) / `makePayingFetch({ preferAsset })` (SDK): when a
   402 offers several `accepts[]` entries (e.g. CC and USDCx), pay in the one whose
-  asset symbol — or structured `instrumentId.id` — matches, case-insensitively.
+  asset symbol (or structured `instrumentId.id`) matches, case-insensitively.
   An explicitly requested asset the 402 does not offer fails closed with the
-  offered list (never a silent fallback to the merchant's first entry); omitted →
+  offered list (never a silent fallback to the merchant's first entry); when omitted,
   the first compatible entry, exactly today's default. Selection only: spending a
   registry token still requires `CANTON_AGENT_PAYABLE_INSTRUMENTS`, and a
   preferred-but-unconsented asset fails closed with the usual consent error. The

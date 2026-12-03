@@ -18,6 +18,7 @@ import {
   withdraw,
   isOutcomeUnknownError,
   executeSwap,
+  checkCantexCcPreapproval,
   resolveSwapIntent,
   resolveSwapTicket,
   swapFloorNotes,
@@ -1296,7 +1297,7 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
           .enum(["cantex", "tradecraft", "auto"])
           .optional()
           .describe(
-            "Venue. Default: cantex for a CC input, tradecraft for a token input (Cantex has left token sells unaccepted). When NOT named, a CC input under 50 CC or a Cantex quote failure routes to tradecraft. Named explicitly, those are errors instead."
+            "Venue. Default: cantex for a CC input, tradecraft for a token input; auto compares free quotes from both. When NOT named, a CC input under 50 CC or a Cantex quote failure routes to tradecraft. Named explicitly, those are errors instead."
           ),
         slippage: z
           .number()
@@ -1333,6 +1334,9 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
       let sentUpdateId: string | undefined;
       // CC this call has written to the spend ledger: the fee, then the input.
       let bookedCC = 0;
+      // The router's advisory lines, kept for the error text too: a refusal
+      // after "routing to Tradecraft" makes sense only with that line.
+      const routeNotes: string[] = [];
       try {
         w = await getWallet();
         const intent = resolveSwapIntent(inSym, outSym);
@@ -1449,6 +1453,11 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
           venueExplicit: venue !== undefined,
           direct: direct === true,
           dsoParty: resolveTrustedDsoParty(process.env, wallet.network),
+          onNote: (n) => routeNotes.push(n.level === "warn" ? `! ${n.text}` : n.text),
+          // A Cantex sale for CC: the free CC preapproval check runs before the fee.
+          checkCcPreapproval: async () => {
+            await checkCantexCcPreapproval(relayFor(wallet), wallet);
+          },
           payingFetch: () =>
             payingFetchFor(wallet, {
               maxPaymentValue: feeCap,
@@ -1483,6 +1492,13 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
           relay: relayFor(w),
         });
         sentUpdateId = sr.sentUpdateId;
+        // A Cantex sale for CC first creates the wallet's CC preapproval, which
+        // prepays its holding fee: CC that left, so the spend ledger books it.
+        const preapprovalFee = sr.ccPreapproval?.feeCC !== undefined ? toNum(sr.ccPreapproval.feeCC) : 0;
+        if (preapprovalFee > 0) {
+          await ledger.recordOutbound(preapprovalFee, Date.now());
+          bookedCC += preapprovalFee;
+        }
         if (inputIsCC) {
           await ledger.recordOutbound(amountNum, Date.now());
           bookedCC += amountNum;
@@ -1510,6 +1526,15 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
         }
 
         const lines: string[] = [];
+        if (sr.ccPreapproval) {
+          lines.push(
+            `created this wallet's CC preapproval first (Cantex pays CC only to a preapproved wallet): ` +
+              (sr.ccPreapproval.feeCC !== undefined
+                ? `fee ${sr.ccPreapproval.feeCC} CC`
+                : "fee unknown (a balance read failed, so it is not in the spend ledger)") +
+              `, expires ${sr.ccPreapproval.expiresAt}, updateId ${sr.ccPreapproval.updateId}`
+          );
+        }
         lines.push(
           `swap ${amount} ${inLabel} -> ${outLabel} on ${ticket.venue}: input sent, updateId ${sr.sentUpdateId}`
         );
@@ -1583,7 +1608,7 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
             if (dropped > 0) {
               warn =
                 `WARNING: the wallet's CC balance fell by ${dropped.toFixed(10)} CC during this call — ` +
-                `funds MOVED (the ticket fee, or the swap input). Check get_balance and \`claim\` before calling swap again.`;
+                `funds MOVED (the ticket fee, a CC preapproval's fee, or the swap input). Check get_balance and \`claim\` before calling swap again.`;
             }
           } catch {
             // A failed balance read is no reason to hide the real error.
@@ -1610,9 +1635,10 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
             ok: false,
           });
         }
+        const routed = routeNotes.length > 0 ? [{ type: "text" as const, text: routeNotes.join("\n") }] : [];
         return warn
-          ? { ...base, content: [{ type: "text" as const, text: warn }, ...base.content] }
-          : base;
+          ? { ...base, content: [{ type: "text" as const, text: warn }, ...base.content, ...routed] }
+          : { ...base, content: [...base.content, ...routed] };
       }
     })
   );

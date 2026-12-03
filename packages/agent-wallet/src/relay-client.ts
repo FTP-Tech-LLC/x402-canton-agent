@@ -558,7 +558,7 @@ export class RelayClient {
     return missing;
   }
 
-  onboardPrepare(b: { publicKey: RelayPublicKey; partyHint: string }) {
+  onboardPrepare(b: { publicKey: RelayPublicKey; partyHint: string; capabilities?: string[] }) {
     return this.req<OnboardPrepareResult>("POST", "/v1/wallet/onboard/prepare", b);
   }
   /** `starterGrant` is set when the relay pays every new wallet a grant (it
@@ -566,11 +566,23 @@ export class RelayClient {
   onboardFinalize(b: {
     onboardingTransactions: string[];
     multiHashSignatures: RelaySignature[];
+    /** The wallet verified the pinned co-validated hosting (covalidators.ts). */
+    covalidation?: true;
   }) {
     return this.req<{
       party: string;
+      /** The relay did what the wallet signed for: co-validation was performed. */
+      covalidation?: boolean;
       starterGrant?: { status?: string; amountCc?: string };
     }>("POST", "/v1/wallet/onboard/finalize", b);
+  }
+  /** Is the party active on the relay's participant? Read-only: how a wallet
+   *  that lost a finalize answer learns the onboarding finished. */
+  onboardStatus(party: string) {
+    return this.req<{ party: string; active: boolean }>(
+      "GET",
+      `/v1/wallet/onboard/status?party=${encodeURIComponent(party)}`
+    );
   }
   submitPrepare(b: unknown) {
     return this.req<{ preparedTransaction: string; hash: string }>(

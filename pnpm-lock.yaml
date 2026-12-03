@@ -36,8 +36,8 @@ importers:
         specifier: workspace:^
         version: link:../client
       '@ftptech/x402-canton-core':
-        specifier: ^1.9.2
-        version: 1.9.2
+        specifier: ^1.9.3
+        version: 1.9.3
       '@ftptech/x402-canton-ledger':
         specifier: ^0.6.6
         version: 0.6.6
@@ -48,8 +48,8 @@ importers:
   packages/client:
     dependencies:
       '@ftptech/x402-canton-core':
-        specifier: ^1.9.2
-        version: 1.9.2
+        specifier: ^1.9.3
+        version: 1.9.3
       '@ftptech/x402-canton-ledger':
         specifier: ^0.6.6
         version: 0.6.6
@@ -60,8 +60,8 @@ importers:
         specifier: workspace:^
         version: link:../agent-wallet
       '@ftptech/x402-canton-core':
-        specifier: ^1.9.2
-        version: 1.9.2
+        specifier: ^1.9.3
+        version: 1.9.3
       '@modelcontextprotocol/sdk':
         specifier: ^1.32.2
         version: 1.32.2(zod@3.25.76)
@@ -253,8 +253,8 @@ packages:
     resolution: {integrity: sha512-43/qtrDUokr7LJqoF2c3+RInu/t4zfrpYdoSDfYyhg52rwLV6TnOvdG4fXm7IkSB3wErkcmJS9iEhjVtOSEjjA==}
     engines: {node: ^18.18.0 || ^20.9.0 || >=21.1.0}
 
-  '@ftptech/x402-canton-core@1.9.2':
-    resolution: {integrity: sha512-ftq9a1nRaTdOzJBTipr0hILVeSaDIeFF/zhofrogfEhQkWNjsKgr/Hopic55O7nLlNKLYqS+Yfn++pA7SS6vPQ==}
+  '@ftptech/x402-canton-core@1.9.3':
+    resolution: {integrity: sha512-BTDsRISqXtKRwwwHtMWpV+Fpz+myleMsaNFnFG73JjBxJf7fk3TNYHs8GeJTXvZM6X5E7zJf8YZ8UgijwSeh4Q==}
 
   '@ftptech/x402-canton-ledger@0.6.6':
     resolution: {integrity: sha512-9GH6HN4mHp5Vs4/fVePsc3+QqpH6hxGwqIK/dbPJKn05tg0VUJXSv8k7glz6kzp1f1VjFq25EA/hbihclhUaoA==}
@@ -1507,7 +1507,7 @@ snapshots:
       '@eslint/core': 0.17.0
       levn: 0.4.1
 
-  '@ftptech/x402-canton-core@1.9.2': {}
+  '@ftptech/x402-canton-core@1.9.3': {}
 
   '@ftptech/x402-canton-ledger@0.6.6':
     dependencies:

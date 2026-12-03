@@ -45,7 +45,9 @@ export function agentKeyFromPrivatePem(pkcs8Pem: string): AgentKeyMaterial {
   // Trim: a PEM piped from `export` (stdin) or read from a file carries a
   // trailing newline, and copy/paste can add leading whitespace — neither is
   // significant, but createPrivateKey rejects some of it.
-  const pem = pkcs8Pem.trim();
+  // The account page's export is "party: ...\nnetwork: ...\n\n<PEM>": the key is the PEM block in it.
+  const block = /-----BEGIN PRIVATE KEY-----[\s\S]*?-----END PRIVATE KEY-----/.exec(pkcs8Pem)?.[0];
+  const pem = (block ?? pkcs8Pem).trim();
   let privateKey: KeyObject;
   try {
     privateKey = createPrivateKey(pem);

@@ -71,6 +71,28 @@ export const KNOWN_REGISTRY_TRUSTED_PARTIES: Readonly<
     [DA_UTILITY_OPERATOR],
   "ember-gold::1220ad9c097ae75192b4716854fa413aa8582c86a62b16714663cdab55e025cc79c4":
     [DA_UTILITY_OPERATOR],
+  // TRKXRWA (Trakx) and BETH: DA Registry Utility instruments too (live metadata
+  // resolves, decimals 10), so each carries the shared operator.
+  "trakx-issuer::1220f2acce9d7491505ee5fabb548e9975bbf0f8efaae98404d7399922fb48a03aeb":
+    [DA_UTILITY_OPERATOR],
+  "beth-network::1220704c3cebc23916785557ebe79a5c7f68d034890a5b15690ea7ce050c7d463075":
+    [DA_UTILITY_OPERATOR],
+  // HANDL (HandlPay): a DA Registry Utility instrument (live metadata resolves,
+  // decimals 10); the admin is the party the SV vote of 2026-03-16 featured for
+  // HandlPay's token.
+  "handl-issuer::12207ac147ad3e95894e7a507da3f04a819e8996f0bdf31c084ab3b77e51746b03cf":
+    [DA_UTILITY_OPERATOR],
+  // cSOL (onRails): the MainNet admin party on onRails' Token identity page
+  // (csol.network/integration/token-identity), whose Utility backend is the DA
+  // Registry Utility. Unlike cETH's, this registrar's AllocationFactory, which
+  // every cSOL transfer exercises, also names onRails' provider party. That
+  // party sits under the namespace of cETH's admin (1220…0350ba), so the
+  // same-namespace rule cannot vouch for it here; it is listed instead.
+  "rails-csol::1220422e7e9e1ec4a30bd850c92ff5fd1fcac1eddb694aa202ce9b75c5e4f31a0058":
+    [
+      DA_UTILITY_OPERATOR,
+      "onrails-provider::12200350ba6e96e3b701c3048b5aa013a8c1c08833e8ebf54339cff581055c29003a",
+    ],
 };
 
 /** MainNet symbol → {admin, id} for the DA Registry Utility instruments this
@@ -113,6 +135,33 @@ export const KNOWN_INSTRUMENTS: Readonly<
     admin:
       "ember-gold::1220ad9c097ae75192b4716854fa413aa8582c86a62b16714663cdab55e025cc79c4",
     id: "eXAU",
+  },
+  // Trakx RWA index and BETH: admins verified against the DA Utility's instrument
+  // metadata. TRKXRWA trades on Tradecraft, BETH on Cantex.
+  TRKXRWA: {
+    admin:
+      "trakx-issuer::1220f2acce9d7491505ee5fabb548e9975bbf0f8efaae98404d7399922fb48a03aeb",
+    id: "TRKXRWA",
+  },
+  BETH: {
+    admin:
+      "beth-network::1220704c3cebc23916785557ebe79a5c7f68d034890a5b15690ea7ce050c7d463075",
+    id: "BETH",
+  },
+  // HandlPay's token: trades on Cantex and on Tradecraft (CC/HANDL and other pools).
+  HANDL: {
+    admin:
+      "handl-issuer::12207ac147ad3e95894e7a507da3f04a819e8996f0bdf31c084ab3b77e51746b03cf",
+    id: "HANDL",
+  },
+  // cSOL as onRails publishes it for MainNet. Another registrar,
+  // rails-csol::12200350ba…, also calls its token cSOL, and Tradecraft's CC/cSOL
+  // pool trades that one; the swap paths check a pool's real instruments, so that
+  // pool is refused. Cantex and the MOD/cSOL and USDXLR/cSOL pools trade this one.
+  cSOL: {
+    admin:
+      "rails-csol::1220422e7e9e1ec4a30bd850c92ff5fd1fcac1eddb694aa202ce9b75c5e4f31a0058",
+    id: "cSOL",
   },
 };
 

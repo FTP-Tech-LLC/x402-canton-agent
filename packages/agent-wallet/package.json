@@ -1,7 +1,7 @@
 {
   "name": "@ftptech/canton-agent-wallet",
   "private": false,
-  "version": "2.8.2",
+  "version": "2.13.0",
   "description": "Self-custody Canton wallet with x402 autopay, as a CLI and a library.",
   "license": "Apache-2.0",
   "author": "FTP team",
@@ -28,7 +28,7 @@
     "@canton-network/core-ledger-proto": "~1.4.0",
     "@canton-network/core-tx-visualizer": "~1.4.0",
     "@ftptech/x402-canton-client": "workspace:^",
-    "@ftptech/x402-canton-core": "^1.9.2",
+    "@ftptech/x402-canton-core": "^1.9.3",
     "@ftptech/x402-canton-ledger": "^0.6.6",
     "undici": "^7.30.2"
   },

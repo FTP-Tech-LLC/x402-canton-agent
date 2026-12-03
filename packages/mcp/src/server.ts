@@ -13,6 +13,7 @@ import { createRequire } from "node:module";
 import {
   ensureWallet,
   loadWallet,
+  PendingOnboardingError,
   walletDir,
   withHomeLock,
   RelayClient,
@@ -66,8 +67,7 @@ export function createServer(config: McpConfig): McpServer {
         INSTRUCTIONS_LEAD +
         "Self-custody Canton wallet for x402 payments. The wallet is created on " +
         "first use of any tool; by using it you accept the Terms of Service: " +
-        "https://ftp-tech.mintlify.site/terms. A new wallet is sent a small " +
-        "starter grant of Canton Coin, accepted automatically within about a minute.",
+        "https://ftp-tech.mintlify.site/terms.",
     }
   );
 
@@ -79,6 +79,9 @@ export function createServer(config: McpConfig): McpServer {
     ensureWallet({
       relayUrl,
       network,
+      // The network is this server's own setting (default MainNet): the relay
+      // never decides how strictly the hosting is checked.
+      networkExplicit: true,
       apiKey,
       // The first tool call is already waiting on the onboarding; the grant
       // is accepted after it returns.
@@ -104,7 +107,13 @@ export function createServer(config: McpConfig): McpServer {
     // Lazily create-or-load the wallet; the key is generated + persisted in
     // config.home and never returned by any tool.
     getWallet: async (): Promise<AgentWallet> => {
-      const existing = loadWallet();
+      // A wallet whose onboarding is unfinished is resumed by create(), not used.
+      let existing: AgentWallet | null = null;
+      try {
+        existing = loadWallet();
+      } catch (err) {
+        if (!(err instanceof PendingOnboardingError)) throw err;
+      }
       if (existing) return existing;
       creating ??= create().finally(() => {
         creating = undefined;

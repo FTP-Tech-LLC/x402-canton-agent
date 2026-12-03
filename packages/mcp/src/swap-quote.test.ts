@@ -6,6 +6,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "./server.js";
 import { fetchPoolRows, fmtNum, formatPools, parsePoolRows, quoteSwap, venueReason, MAX_POOLS_LISTED } from "./swap-quote.js";
+import { KNOWN_INSTRUMENTS } from "@ftptech/canton-agent-wallet";
+
+const MAINNET_DSO = "DSO::1220b1431ef217342db44d516bb9befde802be7d8899637d290895fa58880f19accc";
 
 /**
  * The venues' public APIs are the only thing stubbed: the routing underneath
@@ -22,7 +25,7 @@ const POOLS = {
     { token1: "CC", token2: "CBTC", lp_token_name: "TC CBTC/CC LP", token1_holdings: 643351.4, token2_holdings: 0.8032, lp_fee_percent: 0.2, operator_fee_percent: 0.1 },
     { token1: "CC", token2: "eXAG", lp_token_name: "TC CC/eXAG LP", token1_holdings: 439631, token2_holdings: 845.5, lp_fee_percent: 0.2, operator_fee_percent: 0.1 },
     { token1: "USDCx", token2: "cETH", lp_token_name: "TC USDCx/cETH LP", token1_holdings: 23.58, token2_holdings: 0.0043, lp_fee_percent: 0.2, operator_fee_percent: 0.1 },
-    { token1: "HANDL", token2: "CC", lp_token_name: "TC CC/HANDL LP", token1_holdings: 15836178.5, token2_holdings: 408787.3, lp_fee_percent: 0.2, operator_fee_percent: 0.1 },
+    { token1: "HECTO", token2: "CC", lp_token_name: "TC CC/HECTO LP", token1_holdings: 15836178.5, token2_holdings: 408787.3, lp_fee_percent: 0.2, operator_fee_percent: 0.1 },
   ],
 };
 
@@ -36,12 +39,26 @@ function venues(input: RequestInfo | URL, init?: RequestInit): Promise<Response>
   if (url.startsWith("https://api.tradecraft.fi/")) {
     if (tradecraftDown) return Promise.resolve(new Response("down", { status: 503 }));
     if (url === "https://api.tradecraft.fi/v1/pools") return json(POOLS);
+    // The pool's own AMM data: each leg as the wallet knows it (CC is Amulet under the MainNet DSO).
+    const dis = /\/v1\/disclosures\/([^/]+)\/([^/?]+)$/.exec(url);
+    if (dis) {
+      const leg = (s: string) =>
+        s === "CC" ? { admin: MAINNET_DSO, id: "Amulet" } : (KNOWN_INSTRUMENTS[s] ?? { admin: "unknown::1220", id: s });
+      return json({ amm_data: { instrument1: leg(decodeURIComponent(dis[1]!)), instrument2: leg(decodeURIComponent(dis[2]!)) } });
+    }
     const q = /\/v1\/quoteForFixedInput\/([^/]+)\/([^?]+)\?givingAmount=(.+)$/.exec(url);
     if (q) return json({ user_gets: q[1] === "CC" ? Number(q[3]) * 0.0961 : Number(q[3]) * 519.3 });
   }
   if (url === "https://api.cantex.io/v1/public/connect/quote") {
-    const body = JSON.parse(String(init?.body)) as { sellAmount: string; buyInstrumentId: string };
-    return json({ memo: body.buyInstrumentId, returned: { amount: String(Number(body.sellAmount) * 0.097) } });
+    const body = JSON.parse(String(init?.body)) as { sellAmount: string; buyInstrumentId: string; buyInstrumentAdmin: string };
+    return json({
+      memo: body.buyInstrumentId,
+      returned: {
+        amount: String(Number(body.sellAmount) * 0.097),
+        instrument_id: body.buyInstrumentId,
+        instrument_admin: body.buyInstrumentAdmin,
+      },
+    });
   }
   return Promise.resolve(new Response("not found", { status: 404 }));
 }
@@ -112,7 +129,7 @@ describe("formatPools", () => {
     expect(t.indexOf("CC/USDCx")).toBeLessThan(t.indexOf("CBTC/CC"));
     expect(t).toContain("  CBTC/CC: 0.8032 CBTC + 643,351 CC; 1 CBTC = 800,985 CC");
     expect(t).toContain("  CC/USDCx: 3,294,817 CC + 317,682 USDCx; 1 USDCx = 10.37 CC");
-    expect(t).toContain("swap cannot trade (tokens this wallet does not know) (1):\n  CC/HANDL:");
+    expect(t).toContain("swap cannot trade (tokens this wallet does not know) (1):\n  CC/HECTO:");
     expect(t).not.toContain("Token to token");
   });
 
@@ -137,7 +154,7 @@ describe("formatPools", () => {
     expect(formatPools(rows, { in: "usdcx", capsSet: false })).toMatch(/^Tradecraft pools: 2 of 5\./);
     expect(formatPools(rows, { in: "CC", out: "cbtc", capsSet: false })).toMatch(/^Tradecraft pools: 1 of 5\./);
     expect(formatPools(rows, { in: "DOGE", capsSet: false })).toBe(
-      "No Tradecraft pool for DOGE. Tokens with a pool: CBTC, CC, cETH, eXAG, HANDL, USDCx."
+      "No Tradecraft pool for DOGE. Tokens with a pool: CBTC, CC, cETH, eXAG, HECTO, USDCx."
     );
   });
 });
@@ -149,16 +166,16 @@ describe("formatPools edge cases", () => {
 });
 
 describe("quoteSwap", () => {
-  const intent = { inCanon: "CC", outCanon: "USDCx", inInstrument: null, outInstrument: { admin: "x::1220", id: "USDCx" } };
+  const intent = { inCanon: "CC", outCanon: "USDCx", inInstrument: null, outInstrument: KNOWN_INSTRUMENTS.USDCx };
 
   it("stops a venue that does not answer at the deadline, and still quotes the other", async () => {
     vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
       String(input).includes("api.cantex.io")
-        ? new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)))
+        ? new Promise<Response>((_, reject) => (init?.signal?.aborted ? reject(init.signal.reason) : init?.signal?.addEventListener("abort", () => reject(init.signal!.reason))))
         : venues(input, init)
     );
     const t0 = Date.now();
-    const q = await quoteSwap({ intent: intent as never, amount: "100", dsoParty: "DSO::1220dso", deadlineMs: 300 });
+    const q = await quoteSwap({ intent: intent as never, amount: "100", dsoParty: MAINNET_DSO, deadlineMs: 300 });
     expect(Date.now() - t0).toBeLessThan(3000);
     expect(q.text).toContain("- cantex: no quote (no answer in time)");
     expect(q.text).toContain("- tradecraft: ~9.61 USDCx");
@@ -166,12 +183,12 @@ describe("quoteSwap", () => {
 
   it("stops when the client stops waiting", async () => {
     vi.stubGlobal("fetch", (_input: RequestInfo | URL, init?: RequestInit) =>
-      new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)))
+      new Promise<Response>((_, reject) => (init?.signal?.aborted ? reject(init.signal.reason) : init?.signal?.addEventListener("abort", () => reject(init.signal!.reason))))
     );
     const c = new AbortController();
     setTimeout(() => c.abort(), 50);
     const t0 = Date.now();
-    const q = await quoteSwap({ intent: intent as never, amount: "100", dsoParty: "DSO::1220dso", signal: c.signal });
+    const q = await quoteSwap({ intent: intent as never, amount: "100", dsoParty: MAINNET_DSO, signal: c.signal });
     expect(Date.now() - t0).toBeLessThan(3000);
     expect(q.text).toContain("- cantex: no quote (no answer in time)");
     // Tradecraft's ticket falls back to a market fill without its API: no number to show.
@@ -179,7 +196,7 @@ describe("quoteSwap", () => {
   });
 
   it("below Tradecraft's minimum it says swap would refuse, and drops the direct path's 'Proceeding'", async () => {
-    const q = await quoteSwap({ intent: intent as never, amount: "5", dsoParty: "DSO::1220dso" });
+    const q = await quoteSwap({ intent: intent as never, amount: "5", dsoParty: MAINNET_DSO });
     expect(q.text).toContain(
       "swap with no venue would refuse this: 5 CC is below Tradecraft's advertised minimum of 6 CC, and the pool would not take it. A direct or auto swap pays no ticket fee and may still try."
     );
@@ -241,6 +258,7 @@ describe("swap_quote tool", () => {
     const r = await tool({});
     expect(r.isError).toBe(false);
     expect(r.text).toMatch(/^Tradecraft pools: 5\./);
+    expect(r.text).toContain("swap checks a pool's tokens by issuer too");
     expect(existsSync(join(r.home, "wallet.json"))).toBe(false);
     expect(calls).toEqual(["GET https://api.tradecraft.fi/v1/pools"]);
   });
@@ -317,8 +335,8 @@ describe("swap_quote tool", () => {
   it("when the other venue quotes more, says how to swap there", async () => {
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).includes("api.cantex.io")) {
-        const body = JSON.parse(String(init?.body)) as { buyInstrumentId: string; sellAmount: string };
-        return new Response(JSON.stringify({ memo: body.buyInstrumentId, returned: { amount: String(Number(body.sellAmount) * 0.09) } }));
+        const body = JSON.parse(String(init?.body)) as { buyInstrumentId: string; buyInstrumentAdmin: string; sellAmount: string };
+        return new Response(JSON.stringify({ memo: body.buyInstrumentId, returned: { amount: String(Number(body.sellAmount) * 0.09), instrument_id: body.buyInstrumentId, instrument_admin: body.buyInstrumentAdmin } }));
       }
       return venues(input, init);
     });
@@ -339,13 +357,25 @@ describe("swap_quote tool", () => {
     const r = await tool({ in: "eXAG", out: "CC", amount: "0.5" });
     expect(r.text).toContain("- tradecraft: ~259.65 CC");
     expect(r.text).toContain("swap with no venue would use tradecraft");
-    expect(r.text).toMatch(/Cantex has left token sells unaccepted/);
+    expect(r.text).toMatch(/a token input goes to Tradecraft unless a venue is named/);
+  });
+
+  it("venueReason names a refused registrar mismatch and Cantex's minimum, never the venue's text", () => {
+    expect(venueReason(new Error("swap: the Tradecraft CC/cSOL pool trades cSOL from x, not the cSOL from y this wallet means — refusing to send"))).toBe(
+      "its pool trades a different token of that name (refused)"
+    );
+    expect(venueReason(new Error("swap: Cantex would deliver USDCx from x, not cSOL from y — refusing to send"))).toBe(
+      "it quoted a different token (refused)"
+    );
+    expect(
+      venueReason(new Error('swap: Cantex Connect quote failed (HTTP 400) {"error":"minimum ticket size is 50 CC, or equivalent in other instruments"}'))
+    ).toBe("below its minimum of 50 CC or the equivalent");
   });
 
   it("names the known tokens for an unknown one and points at the pool list", async () => {
-    const r = await tool({ in: "CC", out: "HANDL", amount: "10" });
+    const r = await tool({ in: "CC", out: "HECTO", amount: "10" });
     expect(r.isError).toBe(true);
-    expect(r.text).toMatch(/^swap_quote: out "HANDL" is not a known instrument\. Use CC or one of: USDCx/);
+    expect(r.text).toMatch(/^swap_quote: out "HECTO" is not a known instrument\. Use CC or one of: USDCx/);
     expect(r.text).toContain("Without amount, swap_quote lists every Tradecraft pool, these tokens too.");
     expect(calls).toEqual([]);
   });

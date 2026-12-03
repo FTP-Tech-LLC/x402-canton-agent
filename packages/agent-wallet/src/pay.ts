@@ -311,7 +311,9 @@ export async function makePayingFetchForWallet(
   //
   // METHOD-AWARE: the no-nonce transfer-factory path has no same-wallet
   // serialization constraint — each pay signs its OWN relay-prepared transfer
-  // over freshly-read holdings, so serializing them only throttles throughput.
+  // over holdings the relay reserves for it, so serializing them only throttles
+  // throughput. (A wallet whose free holdings cannot cover both still gets the
+  // same holding twice; the ledger refuses one before anything moves.)
   // We therefore peek the method the pay will actually use and SKIP the lock for
   // a recognized (transfer-factory) method; `undefined` ("can't tell" — a
   // non-402-shaped/unparseable challenge) falls through to serialize as a

@@ -41,11 +41,13 @@ function harness(o: {
   cantex?: () => Promise<SwapTicket>;
   local?: () => Promise<SwapTicket>;
   endpoint?: (opts: { venue?: string }) => Promise<SwapTicket>;
+  poolCheck?: () => Promise<"verified" | "unverified">;
 }) {
   const deps = {
     buildCantexTicket: vi.fn(o.cantex ?? (async () => cantexTicket("60"))),
     buildLocalTicket: vi.fn(o.local ?? (async () => tradecraftTicket("59"))),
     fetchTicketFromEndpoint: vi.fn(o.endpoint ?? (async () => cantexTicket("61"))),
+    assertTradecraftPoolInstruments: vi.fn(o.poolCheck ?? (async () => "verified" as const)),
   };
   const payingFetch = vi.fn(async () => globalThis.fetch);
   const notes: SwapNote[] = [];
@@ -232,7 +234,7 @@ describe("resolveSwapTicket — venue routing", () => {
     expect(h.deps.buildCantexTicket).not.toHaveBeenCalled();
     expect(h.notes[0]).toEqual({
       level: "warn",
-      text: "Cantex has left token sells unaccepted; routing USDCx to Tradecraft (name the cantex venue to use it anyway)",
+      text: "a token input goes to Tradecraft unless a venue is named; routing USDCx to Tradecraft (name the cantex or auto venue to sell on Cantex)",
     });
   });
 
@@ -249,11 +251,11 @@ describe("resolveSwapTicket — venue routing", () => {
       onNote: h.onNote,
     });
     expect(r.ticket.venue).toBe("cantex");
-    expect(h.notes.map((n) => n.text).join("\n")).toMatch(/stays locked in the offer until the offer expires and claim returns it/);
+    expect(h.notes.map((n) => n.text).join("\n")).toMatch(/stays locked in the offer until the offer expires \(about 10 minutes\) and claim returns it/);
   });
 
-  it("auto does not quote Cantex for a token input", async () => {
-    const h = harness({});
+  it("auto quotes Cantex for a token input too, and takes the better output", async () => {
+    const h = harness({ cantex: async () => cantexTicket("60"), local: async () => tradecraftTicket("59") });
     const r = await resolveSwapTicket({
       ...base,
       intent: resolveSwapIntent("USDCx", "CC"),
@@ -263,8 +265,21 @@ describe("resolveSwapTicket — venue routing", () => {
       direct: true,
       deps: h.deps,
     });
-    expect(r.ticket.venue).toBe("tradecraft");
-    expect(h.deps.buildCantexTicket).not.toHaveBeenCalled();
+    expect(h.deps.buildCantexTicket).toHaveBeenCalledTimes(1);
+    expect(r.ticket.venue).toBe("cantex");
+  });
+
+  it("auto says why a venue gave no quote", async () => {
+    const h = harness({
+      local: async () => {
+        throw new Error("swap: the Tradecraft CC/cSOL pool trades cSOL from rails-csol::other — refusing to send");
+      },
+    });
+    const r = await resolveSwapTicket({ ...base, venue: "auto", venueExplicit: true, direct: true, deps: h.deps, onNote: h.onNote });
+    expect(r.ticket.venue).toBe("cantex");
+    expect(h.notes.map((n) => n.text).join("\n")).toMatch(
+      /-> chose cantex \(no quote from tradecraft: the Tradecraft CC\/cSOL pool trades cSOL from rails-csol::other — refusing to send\)/
+    );
   });
 
   it("endpoint path: the paying fetch is built exactly once, only when taken, and the venue is passed through", async () => {
@@ -284,6 +299,100 @@ describe("resolveSwapTicket — venue routing", () => {
       outInstrument: USDCX,
     });
     expect(h.deps.buildLocalTicket).not.toHaveBeenCalled();
+  });
+
+  it("endpoint path to Tradecraft checks the pool's tokens before paying, and a mismatch pays nothing", async () => {
+    const h = harness({
+      poolCheck: async () => {
+        throw new Error("swap: the Tradecraft CC/cSOL pool trades cSOL from rails-csol::other — refusing to send");
+      },
+    });
+    await expect(
+      resolveSwapTicket({ ...base, venue: "tradecraft", venueExplicit: true, direct: false, deps: h.deps, payingFetch: h.payingFetch })
+    ).rejects.toThrow(/refusing to send/);
+    expect(h.deps.assertTradecraftPoolInstruments).toHaveBeenCalledTimes(1);
+    expect(h.deps.assertTradecraftPoolInstruments.mock.calls[0]![0]).toMatchObject({
+      inSymbol: "CC",
+      outSymbol: "USDCx",
+      inInstrument: null,
+      outInstrument: USDCX,
+      dsoParty: DSO,
+    });
+    expect(h.payingFetch).not.toHaveBeenCalled();
+    expect(h.deps.fetchTicketFromEndpoint).not.toHaveBeenCalled();
+  });
+
+  it("endpoint path to Cantex does not ask Tradecraft about a pool", async () => {
+    const h = harness({});
+    await resolveSwapTicket({ ...base, venue: "cantex", venueExplicit: true, direct: false, deps: h.deps, payingFetch: h.payingFetch });
+    expect(h.deps.assertTradecraftPoolInstruments).not.toHaveBeenCalled();
+  });
+
+  it("a paid Cantex sale for CC runs the CC preapproval check before the fee, and its refusal pays nothing", async () => {
+    const h = harness({});
+    const check = vi.fn(async () => {
+      throw new Error("swap: Cantex pays CC only to a wallet with a CC TransferPreapproval, and this wallet's could not be confirmed");
+    });
+    await expect(
+      resolveSwapTicket({
+        ...base,
+        intent: resolveSwapIntent("USDCx", "CC"),
+        amount: "5",
+        venue: "cantex",
+        venueExplicit: true,
+        direct: false,
+        deps: h.deps,
+        payingFetch: h.payingFetch,
+        checkCcPreapproval: check,
+      })
+    ).rejects.toThrow(/could not be confirmed/);
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(h.payingFetch).not.toHaveBeenCalled();
+    expect(h.deps.fetchTicketFromEndpoint).not.toHaveBeenCalled();
+  });
+
+  it("the CC preapproval check is not run for a Cantex buy or a Tradecraft sale", async () => {
+    const check = vi.fn(async () => {});
+    const h = harness({ endpoint: async (o) => (o.venue === "tradecraft" ? tradecraftTicket("59") : cantexTicket("61")) });
+    await resolveSwapTicket({ ...base, venue: "cantex", venueExplicit: true, direct: false, deps: h.deps, payingFetch: h.payingFetch, checkCcPreapproval: check });
+    await resolveSwapTicket({ ...base, intent: resolveSwapIntent("USDCx", "CC"), amount: "5", venue: "tradecraft", venueExplicit: true, direct: false, deps: h.deps, payingFetch: h.payingFetch, checkCcPreapproval: check });
+    expect(check).not.toHaveBeenCalled();
+  });
+
+  it("auto leaves Cantex out of a sale for CC when the CC preapproval check refuses, and says why", async () => {
+    const h = harness({ local: async () => tradecraftTicket("59") });
+    const check = vi.fn(async () => {
+      throw new Error("swap: Cantex pays CC only to a wallet with a CC TransferPreapproval, and this wallet has none and no CC to create one");
+    });
+    const r = await resolveSwapTicket({
+      ...base,
+      intent: resolveSwapIntent("USDCx", "CC"),
+      amount: "5",
+      venue: "auto",
+      venueExplicit: true,
+      direct: true,
+      deps: h.deps,
+      onNote: h.onNote,
+      checkCcPreapproval: check,
+    });
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(h.deps.buildCantexTicket).not.toHaveBeenCalled();
+    expect(r.ticket.venue).toBe("tradecraft");
+    expect(h.notes.map((n) => n.text).join("\n")).toMatch(/auto: Cantex left out \(Cantex pays CC only/);
+  });
+
+  it("auto does not run the CC preapproval check for a buy or for token to token", async () => {
+    const check = vi.fn(async () => {});
+    const h = harness({});
+    await resolveSwapTicket({ ...base, venue: "auto", venueExplicit: true, direct: true, deps: h.deps, checkCcPreapproval: check });
+    await resolveSwapTicket({ ...base, intent: resolveSwapIntent("USDCx", "CBTC"), amount: "5", venue: "auto", venueExplicit: true, direct: true, deps: h.deps, checkCcPreapproval: check });
+    expect(check).not.toHaveBeenCalled();
+  });
+
+  it("a pool check that could not reach Tradecraft (table pair) goes ahead with a warning", async () => {
+    const h = harness({ poolCheck: async () => "unverified" as const, endpoint: async () => tradecraftTicket("59") });
+    await resolveSwapTicket({ ...base, venue: "tradecraft", venueExplicit: true, direct: false, deps: h.deps, payingFetch: h.payingFetch, onNote: h.onNote });
+    expect(h.notes.find((n) => n.level === "warn")?.text).toMatch(/did not answer which tokens the CC\/USDCx pool trades.*goes ahead/);
   });
 
   it("endpoint path without a paying fetch fails closed instead of quoting locally", async () => {

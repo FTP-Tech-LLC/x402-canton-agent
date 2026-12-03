@@ -36,6 +36,7 @@ import {
   type TopologyMapping,
 } from "@canton-network/core-ledger-proto";
 import { len, vintField } from "./_prepared-fixture.js";
+import { MAINNET_SINGLE_HOST } from "./covalidators.js";
 
 /** The bare 32-byte Ed25519 point from an SPKI/DER base64 (trailing 32 bytes). */
 export function rawPoint(spkiB64: string): Uint8Array {
@@ -97,7 +98,8 @@ export function namespaceDelegationTx(
 export function partyToParticipantTx(
   party: string,
   participantUid = "PAR::participant::1220feed",
-  threshold = 1
+  threshold = 1,
+  permission: Enums_ParticipantPermission = Enums_ParticipantPermission.SUBMISSION
 ): string {
   return encodeTopologyTx({
     oneofKind: "partyToParticipant",
@@ -105,7 +107,7 @@ export function partyToParticipantTx(
       party,
       threshold,
       participants: [
-        { participantUid, permission: Enums_ParticipantPermission.SUBMISSION },
+        { participantUid, permission },
       ],
     }),
   });
@@ -214,7 +216,62 @@ export async function faithfulOnboarding(
   const onboardingTransactions = [
     partyToKeyTx(party, [key], 1),
     namespaceDelegationTx(fingerprint, key),
-    partyToParticipantTx(party),
+    // What the relay builds today: its own participant alone, CONFIRMATION, so
+    // the bundle also passes the stricter MainNet check.
+    partyToParticipantTx(party, MAINNET_SINGLE_HOST.uid, 1, Enums_ParticipantPermission.CONFIRMATION),
+  ];
+  const hashToSign = await topologyMultiHash(onboardingTransactions);
+  return { party, publicKeyFingerprint: fingerprint, onboardingTransactions, hashToSign };
+}
+
+/** One HostingParticipant record for `partyToParticipantHostsTx`. `onboarding`
+ *  sets field 3 (the empty Onboarding message), which the typed decoder in
+ *  core-ledger-proto 1.4.0 does not know. */
+export interface HostRecord {
+  uid: string;
+  permission: Enums_ParticipantPermission;
+  onboarding?: boolean;
+}
+
+/** PartyToParticipant topology tx built by hand: any hosts, any threshold,
+ *  optional onboarding flag per host (field 3). */
+export function partyToParticipantHostsTx(
+  party: string,
+  hosts: HostRecord[],
+  threshold: number,
+  keys?: SigningPublicKey[]
+): string {
+  const p2p = Buffer.concat([
+    len(1, Buffer.from(party)),
+    ...(threshold === 0 ? [] : [vintField(2, threshold)]),
+    ...hosts.map((h) =>
+      len(
+        3,
+        Buffer.concat([
+          len(1, Buffer.from(h.uid)),
+          ...(h.permission === 0 ? [] : [vintField(2, h.permission)]),
+          ...(h.onboarding ? [len(3, Buffer.alloc(0))] : []),
+        ])
+      )
+    ),
+    ...(keys ? [len(6, signingKeysWithThreshold(keys, 1))] : []),
+  ]);
+  return partyToParticipantRawTx(p2p);
+}
+
+/** `faithfulOnboarding`, with the PartyToParticipant replaced by `p2pTx`. */
+export async function faithfulOnboardingWithHosting(
+  publicKeySpkiB64: string,
+  buildP2p: (party: string, key: SigningPublicKey) => string
+): Promise<FaithfulOnboarding> {
+  const point = rawPoint(publicKeySpkiB64);
+  const fingerprint = await keyFingerprint(point);
+  const party = `agent::${fingerprint}`;
+  const key = signingKey(point);
+  const onboardingTransactions = [
+    partyToKeyTx(party, [key], 1),
+    namespaceDelegationTx(fingerprint, key),
+    buildP2p(party, key),
   ];
   const hashToSign = await topologyMultiHash(onboardingTransactions);
   return { party, publicKeyFingerprint: fingerprint, onboardingTransactions, hashToSign };

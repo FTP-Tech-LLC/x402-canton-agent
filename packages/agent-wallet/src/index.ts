@@ -2,6 +2,7 @@ export * from "./keys.js";
 export * from "./store.js";
 export * from "./relay-client.js";
 export * from "./onboard.js";
+export * from "./covalidators.js";
 export * from "./starter-grant.js";
 export * from "./relay-signer.js";
 export * from "./tx.js";
