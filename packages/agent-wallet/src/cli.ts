@@ -2,7 +2,9 @@
 /**
  * canton-agent-wallet CLI — the surface an agent (or its human) drives.
  *
- *   create  [--relay-url <url>]  generate + onboard a self-custody wallet (idempotent)
+ *   create  [--relay-url <url>] [--hint <name>]
+ *                                generate + onboard a self-custody wallet (idempotent);
+ *                                --hint names a NEW party <name>::<fingerprint> (default agent)
  *   address                      print the party id (fund this)
  *   balance                      print every instrument the wallet holds (CC + registry tokens)
  *   claim                        accept incoming transfers (e.g. the initial funding), and take
@@ -23,7 +25,9 @@
  *                                x402 402 challenge; --asset prefers that
  *                                instrument (e.g. USDCx) when the 402 offers
  *                                several, else the first compatible entry
- *   withdraw --to <p>            send CC back out (--amount <cc> for a partial amount)
+ *   withdraw --to <p>            send CC back out (--amount <cc> for a partial amount;
+ *                                --memo <text> sets the transfer reason, where an
+ *                                exchange reads the deposit tag)
  *   swap --in <SYM> --out <SYM> --amount <n> [--venue cantex|tradecraft|auto] [--slippage <pct>] [--direct] [--no-wait]
  *                                swap on Cantex (default for a CC input) or Tradecraft (default for a token input): pre-approve the output, send
  *                                the input to the pool, and WAIT until the output
@@ -71,8 +75,9 @@
 import { readFileSync } from "node:fs";
 import { readPaymentResponseHeader } from "@ftptech/x402-canton-client";
 import { ensureWallet } from "./onboard.js";
+import { rehostCommand } from "./rehost/command.js";
 import type { StarterGrantResult } from "./starter-grant.js";
-import { loadWallet, saveWallet, walletPath, type AgentWallet } from "./store.js";
+import { loadWallet, loadWalletRaw, saveWallet, walletPath, type AgentWallet } from "./store.js";
 import { agentKeyFromPrivatePem, readSignerFromWallet } from "./keys.js";
 import { makePayingFetch } from "./pay.js";
 import { RelayClient, isHoldingsExceedNodeLimitError } from "./relay-client.js";
@@ -90,7 +95,7 @@ import {
 import { isTrustedRegistryAdmin, resolveSwapSymbol } from "./registry-parties.js";
 import { mergeHoldings, mergeAllRegistryHoldings } from "./merge.js";
 import { withdraw } from "./withdraw.js";
-import { executeSwap } from "./swap.js";
+import { executeSwap, checkCantexCcPreapproval } from "./swap.js";
 import {
   resolveSwapIntent,
   resolveSwapTicket,
@@ -119,11 +124,15 @@ import {
   intFlag,
   positionals,
   resolveNetwork,
+  networkIsExplicit,
   resolveRelayUrl,
   MISSING_RELAY_HELP,
   relayUnreachable,
   withdrawAmount,
   withdrawArgsError,
+  withdrawMemo,
+  createHint,
+  TRANSFER_REASON_KEY,
   preapprovalMode,
   payLimits,
   paidNotServed,
@@ -184,12 +193,46 @@ async function main(): Promise<void> {
     return relayFor(w);
   };
 
+  // A wallet whose onboarding was signed but never confirmed (a lost answer, a
+  // relay that was busy) is finished before any other command runs: its key is
+  // kept, and the relay is asked whether it is already active.
+  if (cmd && !["create", "import", "export", "rehost", "help", "--help", "-h", "version", "--version"].includes(cmd)) {
+    const raw = loadWalletRaw();
+    if (raw?.pendingOnboarding) {
+      console.error("finishing the wallet's onboarding first…");
+      try {
+        await ensureWallet({
+          relayUrl: resolveRelayUrl(args) ?? raw.relayUrl,
+          network: raw.network,
+          apiKey: API_KEY,
+        });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
   switch (cmd) {
     case "create": {
       const relayUrl = requireRelay(args);
-      const existing = loadWallet();
-      if (!existing) console.error("creating the wallet (takes about half a minute)…");
-      else if (existing.relayUrl !== relayUrl) {
+      const hint = createHint(args);
+      if (hint.kind === "error") return fail(hint.message);
+      const stored = loadWalletRaw();
+      const existing = stored && !stored.pendingOnboarding ? stored : null;
+      if (stored?.pendingOnboarding) {
+        console.error(`resuming the onboarding of ${stored.party} (its key is kept)…`);
+      }
+      // A hint names only a NEW party. Ignoring it on an existing wallet would let
+      // someone who meant to create `ftp-treasury` walk away with the old party.
+      // Re-running with the hint the wallet already has is the idempotent case.
+      if (stored && hint.kind === "hint" && !stored.party.startsWith(`${hint.hint}::`)) {
+        return fail(
+          `a wallet already exists here (${stored.party}); --hint names only a new wallet. ` +
+            `Use another CANTON_AGENT_HOME to create ${hint.hint}.`
+        );
+      }
+      if (!stored) console.error("creating the wallet (takes about half a minute)…");
+      else if (existing && existing.relayUrl !== relayUrl) {
         console.error(
           `a wallet already exists; it keeps its saved relay ${existing.relayUrl}. ` +
             `To switch it to ${relayUrl}: canton-agent-wallet set-relay ${relayUrl}`
@@ -198,14 +241,29 @@ async function main(): Promise<void> {
       // A relay that funds new wallets sends a starter grant; ensureWallet
       // waits for it and accepts it before returning.
       const grant: { r?: StarterGrantResult } = {};
-      const w = await ensureWallet({
-        relayUrl,
-        network: resolveNetwork(args),
-        apiKey: API_KEY,
-        onStarterGrant: (r) => {
-          grant.r = r;
-        },
-      });
+      let w: AgentWallet;
+      try {
+        w = await ensureWallet({
+          relayUrl,
+          network: resolveNetwork(args),
+          networkExplicit: networkIsExplicit(args),
+          apiKey: API_KEY,
+          ...(hint.kind === "hint" ? { partyHint: hint.hint } : {}),
+          onStarterGrant: (r) => {
+            grant.r = r;
+          },
+        });
+      } catch (err) {
+        // Signed but not confirmed: say so plainly, not with the relay's raw answer.
+        const pending = loadWalletRaw();
+        if (pending?.pendingOnboarding) {
+          return fail(
+            `onboarding of ${pending.party} is still pending: the key is saved at ${walletPath()}. ` +
+              "Run any canton-agent-wallet command later to finish it."
+          );
+        }
+        throw err;
+      }
       const g = grant.r;
       const starterLine = !g
         ? ""
@@ -698,7 +756,11 @@ async function main(): Promise<void> {
       const badArg = withdrawArgsError(args);
       if (badArg) return fail(badArg);
       const to = flag(args, "--to");
-      if (!to) return fail("usage: canton-agent-wallet withdraw --to <party> [--amount <n>] [--admin <registrar> --id <instrument>]");
+      if (!to) return fail("usage: canton-agent-wallet withdraw --to <party> [--amount <n>] [--memo <text>] [--admin <registrar> --id <instrument>]");
+      // --memo is the transfer's reason, where an exchange reads the deposit tag.
+      // It is part of the command the wallet verifies before signing.
+      const memo = withdrawMemo(args);
+      if (memo.kind === "error") return fail(memo.message);
       // PRESENT-BUT-EMPTY IS NOT ABSENT, and here the difference is the whole
       // wallet. Omitting --amount means "send the full balance" (withdraw.ts),
       // and the old truthiness filter `amount ? {amount} : {}` treated
@@ -732,6 +794,7 @@ async function main(): Promise<void> {
         wallet: requireWallet(),
         ...(amt.kind === "amount" ? { amount: amt.amount } : {}),
         ...(wAdmin && wId ? { instrumentAdmin: wAdmin, instrumentId: wId } : {}),
+        ...(memo.kind === "memo" ? { meta: { [TRANSFER_REASON_KEY]: memo.memo } } : {}),
         apiKey: API_KEY,
       });
       // Say whether it LANDED. Without a TransferPreapproval on the receiver the
@@ -746,7 +809,9 @@ async function main(): Promise<void> {
               ` pending offer they must accept with \`canton-agent-wallet claim\``
             : "";
       console.log(
-        `withdrew ${r.amount} ${wId ?? "CC"} to ${to}\n  updateId: ${r.updateId}${settle}`
+        `withdrew ${r.amount} ${wId ?? "CC"} to ${to}` +
+          (memo.kind === "memo" ? `\n  memo: ${memo.memo}` : "") +
+          `\n  updateId: ${r.updateId}${settle}`
       );
       break;
     }
@@ -764,9 +829,9 @@ async function main(): Promise<void> {
       }
       const slippagePct = parseSlippagePct(flag(args, "--slippage"));
       // Venue selection. Default CANTEX for a CC input (keyless) and Tradecraft for a
-      // token input (resolveSwapTicket: Cantex has left token sells unaccepted);
-      // `tradecraft` uses pool addresses; `auto` compares free quotes from both
-      // eligible venues and picks the better expected output.
+      // token input (see resolveSwapTicket); `tradecraft` uses pool addresses;
+      // `auto` compares free quotes from both venues and picks the better
+      // expected output.
       const venue = parseSwapVenue(flag(args, "--venue"));
       const intent = resolveSwapIntent(inSym, outSym, { in: "--in", out: "--out" });
       const { inCanon, outCanon } = intent;
@@ -782,10 +847,12 @@ async function main(): Promise<void> {
       };
       // A swap the wallet cannot cover is refused here, before the ticket fee
       // (a payment) is spent on it (swap-cover.ts).
-      if (existing) {
-        const coverRelay = new RelayClient({ relayUrl: resolveRelayUrl(args) ?? existing.relayUrl, apiKey: API_KEY, readSigner: readSignerFromWallet(existing) });
+      const swapRelay = existing
+        ? new RelayClient({ relayUrl: resolveRelayUrl(args) ?? existing.relayUrl, apiKey: API_KEY, readSigner: readSignerFromWallet(existing) })
+        : undefined;
+      if (existing && swapRelay) {
         const fee = direct || venue === "auto" ? "0" : SWAP_TICKET_FEE_CC;
-        const refusal = await swapNotCovered(coverRelay, existing.party, intent, amount, fee);
+        const refusal = await swapNotCovered(swapRelay, existing.party, intent, amount, fee);
         if (refusal) return fail(refusal);
       }
       const { ticket } = await resolveSwapTicket({
@@ -797,6 +864,15 @@ async function main(): Promise<void> {
         direct,
         dsoParty,
         onNote: printNote,
+        // A Cantex sale for CC on a paid ticket: the CC preapproval check runs
+        // before the fee (checkCantexCcPreapproval is free).
+        ...(existing && swapRelay
+          ? {
+              checkCcPreapproval: async () => {
+                await checkCantexCcPreapproval(swapRelay, relayFor(existing));
+              },
+            }
+          : {}),
         payingFetch: async () => {
           const relayUrl =
             resolveRelayUrl(args) ?? existing?.relayUrl ?? fail(MISSING_RELAY_HELP);
@@ -833,6 +909,13 @@ async function main(): Promise<void> {
         preapproveOutput: !boolFlag(args, "--no-preapprove"),
         waitForOutput: wait,
       });
+      if (sr.ccPreapproval) {
+        console.log(
+          `created a CC TransferPreapproval (Cantex pays CC only to a preapproved wallet)\n` +
+            `  fee:       ${sr.ccPreapproval.feeCC !== undefined ? `${sr.ccPreapproval.feeCC} CC` : "unknown (a balance read failed)"}, expires ${sr.ccPreapproval.expiresAt}\n` +
+            `  updateId:  ${sr.ccPreapproval.updateId}`
+        );
+      }
       const head = `sent input to pool\n  updateId: ${sr.sentUpdateId}`;
       if (!wait) {
         console.log(
@@ -980,11 +1063,34 @@ async function main(): Promise<void> {
       }
       break;
     }
+    case "rehost": {
+      // Check and sign one hosting proposal with the party's own key; no relay, no node.
+      try {
+        // The facts are printed before the key is used; the rest after.
+        let shown = 0;
+        const lines = await rehostCommand(args, (pre) => {
+          console.log(pre.join("\n"));
+          shown = pre.length;
+        });
+        console.log(lines.slice(shown).join("\n"));
+      } catch (err) {
+        return fail(`REFUSED ${err instanceof Error ? err.message : String(err)}`);
+      }
+      break;
+    }
     case "export": {
-      const w = loadWallet();
+      const w = loadWalletRaw();
       if (!w) return fail("no wallet yet — run: canton-agent-wallet create");
+      // The key alone restores the namespace, not the party's name: keep the party
+      // id with the key, and restore with the same --hint.
+      const sep = w.party.lastIndexOf("::");
+      const name = sep > 0 ? w.party.slice(0, sep) : "agent";
       console.error(
-        "!  PRIVATE KEY below — anyone who has it controls your funds. Store it securely.\n"
+        "!  PRIVATE KEY below — anyone who has it controls your funds. Store it securely.\n" +
+          `   party: ${w.party}\n` +
+          `   restore: canton-agent-wallet import --relay-url <url> --key-file <file>` +
+          (name !== "agent" ? ` --hint ${name}` : "") +
+          "\n"
       );
       console.log(w.privateKeyPkcs8Pem);
       break;
@@ -998,6 +1104,10 @@ async function main(): Promise<void> {
             "  point CANTON_AGENT_HOME at an empty directory and re-run."
         );
       const relayUrl = requireRelay(args);
+      // The key restores the namespace; the name part comes from --hint, so a
+      // wallet created with `create --hint X` comes back as X::… only with it.
+      const importHint = createHint(args, "import");
+      if (importHint.kind === "error") return fail(importHint.message);
       const keyFile = flag(args, "--key-file");
       let pem: string;
       if (keyFile) pem = readFileSync(keyFile, "utf8");
@@ -1013,12 +1123,17 @@ async function main(): Promise<void> {
         network: resolveNetwork(args),
         apiKey: API_KEY,
         key: agentKeyFromPrivatePem(pem),
+        networkExplicit: networkIsExplicit(args),
         restore: true,
+        ...(importHint.kind === "hint" ? { partyHint: importHint.hint } : {}),
       });
       console.log(
         `wallet restored (${w.network})\n` +
           `  party:   ${w.party}\n` +
-          `  run: canton-agent-wallet balance`
+          `  check it is the party you backed up, then run: canton-agent-wallet balance` +
+          (importHint.kind === "default"
+            ? "\n  a wallet created with --hint <name> restores only with the same --hint"
+            : "")
       );
       break;
     }
@@ -1047,7 +1162,7 @@ async function main(): Promise<void> {
     }
     default:
       console.error(
-        "canton-agent-wallet: create | address | balance | claim | merge [--target <n>] [--batch <n>] [--max-rounds <n>] [--dry-run] [--yes] [--admin <registrar> --id <instrument> | --all-tokens] | preapproval [--status] [--admin <DSO|registrar>] [--id <instrument>] [--operator-token <t>] [--days <n>] [--expires-at <iso>] | pay [--asset <symbol>] [--max <amount>] [--pay-to <party>] <url> | swap --in <SYM> --out <SYM> --amount <n> [--venue cantex|tradecraft|auto] [--slippage <pct>] [--direct] [--no-wait] [--max-fee <cc>] [--swap-merchant <party>] [--no-preapprove] | withdraw --to <party> [--amount <n>] [--admin <registrar> --id <instrument>] | tc setup|orders|status|fills|cancel|withdraw --pair <A>/<B> [...] | export | import | set-relay <url>\n" +
+        "canton-agent-wallet: create [--hint <name>] | address | balance | claim | merge [--target <n>] [--batch <n>] [--max-rounds <n>] [--dry-run] [--yes] [--admin <registrar> --id <instrument> | --all-tokens] | preapproval [--status] [--admin <DSO|registrar>] [--id <instrument>] [--operator-token <t>] [--days <n>] [--expires-at <iso>] | pay [--asset <symbol>] [--max <amount>] [--pay-to <party>] <url> | swap --in <SYM> --out <SYM> --amount <n> [--venue cantex|tradecraft|auto] [--slippage <pct>] [--direct] [--no-wait] [--max-fee <cc>] [--swap-merchant <party>] [--no-preapprove] | withdraw --to <party> [--amount <n>] [--memo <text>] [--admin <registrar> --id <instrument>] | tc setup|orders|status|fills|cancel|withdraw --pair <A>/<B> [...] | export | import | set-relay <url> | rehost sign --shape add|final|abort ... (`rehost sign --help`)\n" +
           "  relay required for create/pay/import: --relay-url <url> or CANTON_AGENT_RELAY_URL\n" +
           `  pay exits ${PAID_NOT_SERVED_EXIT_CODE} when a payment was signed and the request did not succeed: it may have settled, do not pay again (check balance)\n` +
           "  preapproval = merchant TransferPreapproval setup for the transfer-factory (V3, 1-tx) path (--status to just check)."

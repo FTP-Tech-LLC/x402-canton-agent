@@ -92,6 +92,47 @@ describe("KNOWN_INSTRUMENTS", () => {
     }
   });
 
+  it("includes TRKXRWA, BETH and HANDL with their DA-Utility admins and the shared operator", () => {
+    const DA_OPERATOR =
+      "auth0_007c6643538f2eadd3e573dd05b9::12205bcc106efa0eaa7f18dc491e5c6f5fb9b0cc68dc110ae66f4ed6467475d7c78e";
+    const cases: Array<[string, RegExp]> = [
+      ["TRKXRWA", /^trakx-issuer::1220f2acce9d/],
+      ["BETH", /^beth-network::1220704c3ceb/],
+      ["HANDL", /^handl-issuer::12207ac147ad3e95894e7a507da3f04a819e8996f0bdf31c084ab3b77e51746b03cf$/],
+    ];
+    for (const [id, admin] of cases) {
+      const inst = KNOWN_INSTRUMENTS[id];
+      expect(inst?.id).toBe(id);
+      expect(inst?.admin).toMatch(admin);
+      expect(resolveTrustedRegistryParties(inst!.admin, {} as NodeJS.ProcessEnv).has(DA_OPERATOR)).toBe(true);
+      expect(resolveSwapSymbol(id.toLowerCase())).toEqual({ kind: "registry", symbol: id, instrument: inst });
+    }
+  });
+
+  it("trusts onRails' provider party for cSOL transfers, and for no other registrar", () => {
+    const provider = "onrails-provider::12200350ba6e96e3b701c3048b5aa013a8c1c08833e8ebf54339cff581055c29003a";
+    expect(
+      resolveTrustedRegistryParties("rails-csol::1220422e7e9e1ec4a30bd850c92ff5fd1fcac1eddb694aa202ce9b75c5e4f31a0058", {}).has(provider)
+    ).toBe(true);
+    for (const [admin, parties] of Object.entries(KNOWN_REGISTRY_TRUSTED_PARTIES)) {
+      if (!admin.startsWith("rails-csol::1220422e")) expect(parties).not.toContain(provider);
+    }
+  });
+
+  it("maps cSOL to onRails' MainNet registrar, never the other cSOL registrar", () => {
+    expect(KNOWN_INSTRUMENTS.cSOL).toEqual({
+      admin: "rails-csol::1220422e7e9e1ec4a30bd850c92ff5fd1fcac1eddb694aa202ce9b75c5e4f31a0058",
+      id: "cSOL",
+    });
+    expect(resolveSwapSymbol("csol")).toEqual({ kind: "registry", symbol: "cSOL", instrument: KNOWN_INSTRUMENTS.cSOL });
+    expect(
+      isTrustedRegistryAdmin(
+        "rails-csol::12200350ba6e96e3b701c3048b5aa013a8c1c08833e8ebf54339cff581055c29003a",
+        {} as NodeJS.ProcessEnv
+      )
+    ).toBe(false);
+  });
+
   it("includes the Ember metals eXAG/eXAU with their DA-Utility admins", () => {
     expect(KNOWN_INSTRUMENTS.eXAG?.id).toBe("eXAG");
     expect(KNOWN_INSTRUMENTS.eXAG?.admin).toMatch(/^ember-silver::1220/);

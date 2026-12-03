@@ -11,6 +11,9 @@ import {
   relayUnreachable,
   withdrawAmount,
   withdrawArgsError,
+  withdrawMemo,
+  createHint,
+  TRANSFER_REASON_KEY,
   preapprovalMode,
   payLimits,
   preapprovalInstrumentId,
@@ -480,5 +483,67 @@ describe("amuletPreapprovalPlan: a create needs proof there is none", () => {
     expect(amuletPreapprovalPlan({ hasPreapproval: false }, false)).toBe("create");
     expect(amuletPreapprovalPlan({ hasPreapproval: false, expired: true }, false)).toBe("create");
     expect(amuletPreapprovalPlan({ hasPreapproval: true, expired: true }, false)).toBe("create");
+  });
+});
+
+describe("withdraw --memo", () => {
+  it("is optional", () => {
+    expect(withdrawMemo(["--to", "p", "--amount", "5"])).toEqual({ kind: "none" });
+  });
+  it("reads both spellings", () => {
+    expect(withdrawMemo(["--to", "p", "--memo", "11494670"])).toEqual({ kind: "memo", memo: "11494670" });
+    expect(withdrawMemo(["--to", "p", "--memo=11494670"])).toEqual({ kind: "memo", memo: "11494670" });
+  });
+  it("refuses present-but-empty, so a deposit never goes out without the tag the caller meant", () => {
+    expect(withdrawMemo(["--to", "p", "--memo"]).kind).toBe("error");
+    expect(withdrawMemo(["--to", "p", "--memo", ""]).kind).toBe("error");
+    expect(withdrawMemo(["--to", "p", "--memo="]).kind).toBe("error");
+    expect(withdrawMemo(["--to", "p", "--memo", "   "]).kind).toBe("error");
+  });
+  it("refuses spaces at the ends, control characters and an over-long memo", () => {
+    expect(withdrawMemo(["--memo", " 11494670"]).kind).toBe("error");
+    expect(withdrawMemo(["--memo", "11494670 "]).kind).toBe("error");
+    expect(withdrawMemo(["--memo", "tag\nx"]).kind).toBe("error");
+    expect(withdrawMemo(["--memo", "x".repeat(257)]).kind).toBe("error");
+    expect(withdrawMemo(["--memo", "x".repeat(256)])).toEqual({ kind: "memo", memo: "x".repeat(256) });
+  });
+  it("is a known withdraw option", () => {
+    expect(withdrawArgsError(["--to", "p", "--amount", "5", "--memo", "11494670"])).toBeUndefined();
+    expect(withdrawArgsError(["--to", "p", "--memo=11494670"])).toBeUndefined();
+  });
+  it("refuses a memo that starts with '-': an unset $TAG makes the next flag the memo", () => {
+    expect(withdrawMemo(["--to", "EX", "--memo", "--amount=5"]).kind).toBe("error");
+    expect(withdrawMemo(["--to", "EX", "--memo", "--amount", "5"]).kind).toBe("error");
+    expect(withdrawMemo(["--memo", "--to", "EX"]).kind).toBe("error");
+    expect(withdrawMemo(["--memo=-x"]).kind).toBe("error");
+  });
+  it("refuses invisible characters but keeps ordinary non-ASCII text", () => {
+    for (const bad of ["11\u200b494670", "\u202e11494670", "11\u0085", "11\u2028x", "\ufeff11", "11\u00ad", "11\u034f", "11\u3164", "11\ufe0f"]) {
+      expect(withdrawMemo(["--memo", bad]).kind).toBe("error");
+    }
+    expect(withdrawMemo(["--memo", "Überweisung 11"])).toEqual({ kind: "memo", memo: "Überweisung 11" });
+  });
+  it("keys the Splice transfer reason, where exchanges read the deposit tag", () => {
+    expect(TRANSFER_REASON_KEY).toBe("splice.lfdecentralizedtrust.org/reason");
+  });
+});
+
+describe("create --hint", () => {
+  it("defaults when absent", () => {
+    expect(createHint(["--relay-url", "https://r"])).toEqual({ kind: "default" });
+  });
+  it("reads both spellings", () => {
+    expect(createHint(["--hint", "ftp-treasury"])).toEqual({ kind: "hint", hint: "ftp-treasury" });
+    expect(createHint(["--hint=ftp_treasury2"])).toEqual({ kind: "hint", hint: "ftp_treasury2" });
+  });
+  it("refuses an empty or malformed hint before any key is made", () => {
+    for (const bad of [["--hint"], ["--hint", ""], ["--hint="], ["--hint", "ftp::treasury"], ["--hint", "-ftp"], ["--hint", "ftp treasury"], ["--hint", "ftp.treasury"], ["--hint", "a".repeat(65)]]) {
+      expect(createHint(bad).kind).toBe("error");
+    }
+    expect(createHint(["--hint", "a".repeat(64)]).kind).toBe("hint");
+  });
+  it("names the command it parses for", () => {
+    const r = createHint(["--hint", "a::b"], "import");
+    expect(r.kind === "error" && r.message.startsWith("import --hint")).toBe(true);
   });
 });

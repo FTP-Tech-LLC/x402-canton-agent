@@ -1,0 +1,8 @@
+// Bootstrap for n2.conf / repair.conf: connect the local participants to the core sequencer.
+val outDir = Option(System.getProperty("localnet.out")).getOrElse(".")
+nodes.local.start()
+participants.local.foreach(_.synchronizers.connect("local", "http://127.0.0.1:6001"))
+participants.local.foreach(p => utils.retry_until_true(p.synchronizers.active("local")))
+val uids = participants.local.map(p => s""""${p.name}": "${p.id.uid.toProtoPrimitive}"""").mkString("{", ", ", "}")
+better.files.File(s"$outDir/participants.json").write(uids)
+println("LOCALNET READY")

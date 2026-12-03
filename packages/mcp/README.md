@@ -12,7 +12,7 @@ claude mcp add canton-x402 -- npx -y @ftptech/canton-x402-mcp \
   --max-per-tx 1 --daily-cap 2
 ```
 
-The FTP relay settles on Canton MainNet, so payments spend real Canton Coin (CC). The relay sends a new wallet a 0.2 CC starter grant, within its per-IP and daily limits. For more, `request_funding` writes a message for the owner, and `claim` accepts what arrives.
+The FTP relay settles on Canton MainNet, so payments spend real Canton Coin (CC). A new wallet starts empty. `request_funding` writes a message for the owner, and `claim` accepts what arrives.
 
 The hosted server `https://pay.ftptech.xyz/mcp` needs no install, only a passkey sign-in. Its wallet is custodial: FTP holds the key.
 

@@ -29,6 +29,10 @@ export const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--to",
   "--amount",
   "--key-file",
+  // create: the name part of a new wallet's party id.
+  "--hint",
+  // withdraw: the transfer's reason memo (an exchange reads its deposit tag there).
+  "--memo",
   // merge: consolidate dust amulets. `--dry-run` and `--yes` are BOOLEAN flags (no
   // value), so they are intentionally NOT listed here — only the value-taking merge
   // flags are. (`--yes` acknowledges the GS-traffic cost of a >20-batch whale pass.)
@@ -166,6 +170,16 @@ export function resolveNetwork(
   return flag(args, "--network") || env.CANTON_AGENT_NETWORK || DEFAULT_NETWORK;
 }
 
+/** The caller named a network itself (`--network` or CANTON_AGENT_NETWORK), as
+ *  opposed to getting the default. Only then may the hosting check be looser
+ *  than MainNet's: a relay never decides how strict the wallet is. */
+export function networkIsExplicit(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  return Boolean(flag(args, "--network") || env.CANTON_AGENT_NETWORK);
+}
+
 /** Message shown when no relay URL is supplied (flag or env). */
 export const MISSING_RELAY_HELP =
   "no relay URL — pass --relay-url <url> or set CANTON_AGENT_RELAY_URL.\n" +
@@ -197,6 +211,7 @@ function isPaymentUnconfirmed(err: unknown): boolean {
 const WITHDRAW_FLAGS: ReadonlySet<string> = new Set([
   "--to",
   "--amount",
+  "--memo",
   "--admin",
   "--id",
   "--relay-url",
@@ -216,11 +231,87 @@ export function withdrawArgsError(args: readonly string[]): string | undefined {
       (name !== undefined
         ? `withdraw: unknown option ${name}`
         : `withdraw: unexpected argument ${JSON.stringify(a)}`) +
-      `. Refusing: withdraw takes only --to, --amount, --admin, --id and ` +
+      `. Refusing: withdraw takes only --to, --amount, --memo, --admin, --id and ` +
       `--relay-url. Pass the amount as --amount <n>; omit --amount to send the FULL balance.`
     );
   }
   return undefined;
+}
+
+/** Splice's transfer reason key. Exchanges read a deposit tag or memo from it. */
+export const TRANSFER_REASON_KEY = "splice.lfdecentralizedtrust.org/reason";
+
+/** The longest memo `withdraw --memo` sends. */
+export const MAX_MEMO_LENGTH = 256;
+
+/**
+ * The `--memo` decision for `withdraw`. Absent means no memo.
+ *
+ * Present but empty is refused, like `--amount`: an exchange credits a deposit by
+ * its tag, so a transfer sent without the tag the caller meant to give can be lost
+ * at the exchange. A memo that starts with `-` is refused: that is what an unset
+ * shell variable leaves (`--memo $TAG --amount 5` reads `--amount` as the memo).
+ * Leading or trailing spaces and control or invisible characters are refused too,
+ * so the signed memo is exactly what the caller sees.
+ */
+export function withdrawMemo(
+  args: readonly string[]
+): { kind: "none" } | { kind: "memo"; memo: string } | { kind: "error"; message: string } {
+  if (!flagPresent(args, "--memo")) return { kind: "none" };
+  const raw = flag(args, "--memo");
+  if (raw === undefined || raw.trim() === "") {
+    return {
+      kind: "error",
+      message: "withdraw --memo was given with no value — refusing. Omit --memo, or pass the memo (an exchange deposit tag, for example).",
+    };
+  }
+  if (raw.startsWith("-")) {
+    return {
+      kind: "error",
+      message:
+        `withdraw --memo starts with "-" (got ${JSON.stringify(raw)}) — refusing: ` +
+        "that is usually the next flag, taken as the memo because the memo itself was empty.",
+    };
+  }
+  if (raw !== raw.trim()) {
+    return { kind: "error", message: "withdraw --memo has leading or trailing spaces — refusing. Pass the memo exactly." };
+  }
+  if (raw.length > MAX_MEMO_LENGTH) {
+    return { kind: "error", message: `withdraw --memo is longer than ${MAX_MEMO_LENGTH} characters — refusing.` };
+  }
+  // Cc: C0, DEL and C1 controls. Cf: zero-width and bidi characters. Zl, Zp: line
+  // and paragraph separators. Default_Ignorable_Code_Point: the rest that render
+  // as nothing (variation selectors, U+034F, U+3164). None of them show when the
+  // memo is printed.
+  if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(raw)) {
+    return { kind: "error", message: "withdraw --memo contains control or invisible characters — refusing." };
+  }
+  return { kind: "memo", memo: raw };
+}
+
+/** A party hint is the name part of a party id, `<hint>::<fingerprint>`. */
+const PARTY_HINT = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+/**
+ * The `--hint` decision for `create` and `import`. Absent means the default hint
+ * (`agent`). Present, it must be 1-64 letters, digits, `-` or `_`, starting with a
+ * letter or digit; anything else is refused before a key is made or restored.
+ */
+export function createHint(
+  args: readonly string[],
+  command: "create" | "import" = "create"
+): { kind: "default" } | { kind: "hint"; hint: string } | { kind: "error"; message: string } {
+  if (!flagPresent(args, "--hint")) return { kind: "default" };
+  const raw = flag(args, "--hint");
+  if (raw === undefined || !PARTY_HINT.test(raw)) {
+    return {
+      kind: "error",
+      message:
+        `${command} --hint takes 1-64 letters, digits, - or _, starting with a letter or digit ` +
+        `(got ${JSON.stringify(raw ?? "")}) — refusing.`,
+    };
+  }
+  return { kind: "hint", hint: raw };
 }
 
 /**

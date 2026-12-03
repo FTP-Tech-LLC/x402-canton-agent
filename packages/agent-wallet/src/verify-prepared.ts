@@ -157,6 +157,7 @@ import {
   // refuses at --max-warnings 0.
   PreparedTransferMismatchError,
 } from "@ftptech/x402-canton-core";
+import { COVALIDATED_HOSTING_MAINNET, MAINNET_SINGLE_HOST, MAINNET_SINGLE_HOST_UIDS } from "./covalidators.js";
 export interface HashBindingOptions {
   /**
    * A function that recomputes the signing hash from the prepared-transaction
@@ -392,6 +393,12 @@ export interface OnboardingTopologyExpectation {
   party: string;
   /** The relay-returned canonical key fingerprint (the party's namespace). */
   publicKeyFingerprint: string;
+  /** The network the relay settles on, when known. On `canton:mainnet` only the
+   *  pinned trio, or the relay's own single participant, may host the party. */
+  network?: string | undefined;
+  /** `import` of an existing party: nothing about its hosting is signed, so who hosts it is not checked.
+   *  The key and namespace bindings are checked as always. */
+  restore?: boolean | undefined;
 }
 
 /** The raw 32-byte Ed25519 public key from an SPKI/DER base64, via JWK `x`
@@ -427,11 +434,14 @@ function partyNamespace(party: string): string | undefined {
  * Assert the relay-returned onboarding topology binds the agent's OWN key and
  * namespace. Call this BEFORE signing the onboarding `multiHash`. Fail-closed:
  * anything not positively proven throws `OnboardingTopologyMismatchError`.
+ *
+ * Returns `covalidated: true` when the party's hosting is exactly the pinned
+ * co-validated trio (see covalidators.ts); the caller then tells the relay so.
  */
 export function assertOnboardingTopologyBindsKey(
   onboardingTransactionsB64: string[],
   expect: OnboardingTopologyExpectation
-): void {
+): { covalidated: boolean } {
   // (C) namespace anchor must be present.
   if (
     typeof expect.publicKeyFingerprint !== "string" ||
@@ -504,7 +514,7 @@ export function assertOnboardingTopologyBindsKey(
   // scan misses (an extra signing key in the PartyToKeyMapping, threshold>1, a
   // foreign NamespaceDelegation target, a co-hosting foreign participant set with
   // a consortium threshold, etc.).
-  assertOnboardingTopologyDecodeBindsKey(onboardingTransactionsB64, expect, rawKey);
+  return assertOnboardingTopologyDecodeBindsKey(onboardingTransactionsB64, expect, rawKey);
 }
 
 /* ──────────────────────────────────────────────────────────────────────────
@@ -713,11 +723,64 @@ function assertPartySigningKeys(
   }
 }
 
+/** HostingParticipant.permission: PARTICIPANT_PERMISSION_CONFIRMATION. */
+const PERMISSION_CONFIRMATION = 2;
+
+/**
+ * True iff this PartyToParticipant (raw bytes) hosts the party on EXACTLY the
+ * pinned co-validated set: the same uids, no extra and no repeats, every
+ * permission CONFIRMATION, threshold 2, and host records carrying only
+ * participant_uid (1) and permission (2). Field 3 (`onboarding`) is refused:
+ * the typed decoder does not see it, and a host with the flag set does not
+ * confirm transactions until onboarded. Read from the raw bytes for that
+ * reason. Not bound to a network: the wallet learns the relay's network only
+ * after finalize.
+ */
+function isPinnedCovalidatedHosting(p2p: Buffer): boolean {
+  const fields = rawFields(p2p);
+  const threshold = rawOnly(fields, 2, 0, "PartyToParticipant.threshold");
+  if (threshold?.value !== COVALIDATED_HOSTING_MAINNET.threshold) return false;
+  const hostRecords = fields.filter((f) => f.no === 3);
+  const pinned: readonly string[] = COVALIDATED_HOSTING_MAINNET.hosts;
+  if (hostRecords.length !== pinned.length) return false;
+  const seen = new Set<string>();
+  for (const rec of hostRecords) {
+    if (rec.wire !== 2) return false;
+    const host = rawFields(rec.bytes!);
+    if (host.some((f) => f.no !== 1 && f.no !== 2)) return false;
+    const uid = rawOnly(host, 1, 2, "HostingParticipant.participant_uid");
+    const permission = rawOnly(host, 2, 0, "HostingParticipant.permission");
+    if (uid === undefined || permission?.value !== PERMISSION_CONFIRMATION) return false;
+    const name = uid.bytes!.toString("utf8");
+    if (!pinned.includes(name) || seen.has(name)) return false;
+    seen.add(name);
+  }
+  return seen.size === pinned.length;
+}
+
+/** True iff this PartyToParticipant (raw bytes) is exactly what the relay builds
+ *  for a single-host wallet: party, threshold 1, ONE host record carrying only the
+ *  relay's uid and permission CONFIRMATION (no onboarding flag), and optionally
+ *  party_signing_keys (checked apart by assertPartySigningKeys). */
+function isMainnetSingleHost(p2p: Buffer): boolean {
+  const fields = rawFields(p2p);
+  if (fields.some((f) => ![1, 2, 3, 6].includes(f.no))) return false;
+  if (rawOnly(fields, 2, 0, "PartyToParticipant.threshold")?.value !== MAINNET_SINGLE_HOST.threshold) return false;
+  const hosts = fields.filter((f) => f.no === 3);
+  if (hosts.length !== 1 || hosts[0]!.wire !== 2) return false;
+  const host = rawFields(hosts[0]!.bytes!);
+  if (host.some((f) => f.no !== 1 && f.no !== 2)) return false;
+  const uid = rawOnly(host, 1, 2, "HostingParticipant.participant_uid");
+  const permission = rawOnly(host, 2, 0, "HostingParticipant.permission");
+  const name = uid?.bytes?.toString("utf8");
+  return name !== undefined && MAINNET_SINGLE_HOST_UIDS.includes(name) && permission?.value === PERMISSION_CONFIRMATION;
+}
+
 function assertOnboardingTopologyDecodeBindsKey(
   onboardingTransactionsB64: string[],
   expect: OnboardingTopologyExpectation,
   agentRawKey: Buffer
-): void {
+): { covalidated: boolean } {
   /** True iff a decoded signing key is EXACTLY the agent's own Ed25519 point. */
   const isAgentKey = (pk: { publicKey: Uint8Array } | undefined): boolean => {
     const point = rawPointFromSigningKey(pk);
@@ -727,6 +790,8 @@ function assertOnboardingTopologyDecodeBindsKey(
   let sawPartyToKey = false;
   let sawNsDelegForAgent = false;
   let sawP2PForAgent = false;
+  let sawCovalidatedHosting = false;
+  let sawOtherHosting = false;
 
   for (const txB64 of onboardingTransactionsB64) {
     const raw = rawTopologyMapping(txB64);
@@ -839,8 +904,38 @@ function assertOnboardingTopologyDecodeBindsKey(
               `agent's party is ${JSON.stringify(expect.party)} — refusing to sign`
           );
         }
-        // threshold>1 ⇒ consortium party (multiple participants must co-act) — a
+        // A restore signs nothing for the hosting: only the party's keys must be the agent's.
+        if (expect.restore) {
+          assertPartySigningKeys(raw.bytes, isAgentKey);
+          sawP2PForAgent = true;
+          break;
+        }
+        // The one hosting with threshold>1 we accept: exactly the pinned trio,
+        // each only confirming, threshold 2. Any other threshold>1 is a
+        // consortium party (multiple participants must co-act) — a
         // custody-sharing definition the agent must never sign for its own party.
+        if (m.threshold === 2 && isPinnedCovalidatedHosting(raw.bytes)) {
+          assertPartySigningKeys(raw.bytes, isAgentKey);
+          sawCovalidatedHosting = true;
+          sawP2PForAgent = true;
+          break;
+        }
+        // MainNet: nothing but the relay's own single participant besides the trio.
+        if (expect.network === "canton:mainnet") {
+          if (!isMainnetSingleHost(raw.bytes)) {
+            throw new OnboardingTopologyMismatchError(
+              "onboarding PartyToParticipant is neither the pinned co-validated hosting nor the relay's own " +
+                "single participant (threshold 1, permission CONFIRMATION, no onboarding flag) - refusing to " +
+                "sign on MainNet (another or an extra host would confirm the agent's transactions). " +
+                "If this relay is not on MainNet, pass --network <network> (or set CANTON_AGENT_NETWORK)"
+            );
+          }
+          assertPartySigningKeys(raw.bytes, isAgentKey);
+          sawOtherHosting = true;
+          sawP2PForAgent = true;
+          break;
+        }
+        sawOtherHosting = true;
         if (m.threshold > 1) {
           throw new OnboardingTopologyMismatchError(
             `onboarding PartyToParticipant has threshold ${m.threshold} (>1 = consortium ` +
@@ -891,6 +986,14 @@ function assertOnboardingTopologyDecodeBindsKey(
         "that the bundle onboards the agent's own party)"
     );
   }
+  // One hosting definition per party: a bundle mixing the pinned trio with
+  // another PartyToParticipant is not something an honest relay builds.
+  if (sawCovalidatedHosting && sawOtherHosting) {
+    throw new OnboardingTopologyMismatchError(
+      "relay-returned onboarding bundle carries two different PartyToParticipant hostings - refusing to sign"
+    );
+  }
+  return { covalidated: sawCovalidatedHosting };
 }
 
 

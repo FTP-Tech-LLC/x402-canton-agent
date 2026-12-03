@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ensureWallet } from "./onboard.js";
-import { loadWallet } from "./store.js";
+import { loadWallet, PendingOnboardingError } from "./store.js";
 import { verifyHashB64, generateAgentKey } from "./keys.js";
 import { OnboardingTopologyMismatchError } from "./verify-prepared.js";
 import {
@@ -315,5 +315,76 @@ describe("ensureWallet: the starter-grant poll proves the new wallet's reads", (
     expect(polls.length).toBeGreaterThan(0);
     for (const p of polls) expect(p.proof).toMatch(/^v1\.\d+\.[A-Za-z0-9_-]{86}$/);
     for (const c of seen.filter((c) => !c.url.includes("/pending"))) expect(c.proof).toBeUndefined();
+  });
+});
+
+describe("ensureWallet: the party name is the hint we asked for", () => {
+  // A relay that builds honest topology, but under `nameFor(askedHint)`.
+  function namingRelay(nameFor: (asked: string) => string, finalizeParty?: (built: string) => string) {
+    let built: Awaited<ReturnType<typeof faithfulOnboarding>> | undefined;
+    return {
+      onboardPrepare: vi.fn().mockImplementation(async (b: { publicKey: { keyData: string }; partyHint: string }) => {
+        built = await faithfulOnboarding(b.publicKey.keyData, nameFor(b.partyHint));
+        return {
+          party: built.party,
+          publicKeyFingerprint: built.publicKeyFingerprint,
+          onboardingTransactions: built.onboardingTransactions,
+          hashToSign: built.hashToSign,
+        };
+      }),
+      onboardFinalize: vi.fn().mockImplementation(async () => ({
+        party: finalizeParty ? finalizeParty(built!.party) : built!.party,
+      })),
+      built: () => built!,
+    };
+  }
+
+  it("creates `<hint>::<fingerprint>` for a given hint", async () => {
+    const relay = namingRelay((h) => h);
+    const w = await ensureWallet({ relayUrl: "http://relay", network: "canton:testnet", relay: relay as never, partyHint: "ftp-treasury" });
+    expect(relay.onboardPrepare.mock.calls[0][0].partyHint).toBe("ftp-treasury");
+    expect(w.party).toBe(`ftp-treasury::${relay.built().publicKeyFingerprint}`);
+    expect(loadWallet()?.party).toBe(w.party);
+  });
+
+  it("refuses a prepared party under another name, before signing, and saves nothing", async () => {
+    const relay = namingRelay(() => "other");
+    await expect(
+      ensureWallet({ relayUrl: "http://relay", network: "canton:testnet", relay: relay as never, partyHint: "ftp-treasury" })
+    ).rejects.toThrow(OnboardingTopologyMismatchError);
+    expect(relay.onboardFinalize).not.toHaveBeenCalled();
+    expect(loadWallet()).toBeNull();
+  });
+
+  it("refuses another name on the default hint too", async () => {
+    const relay = namingRelay(() => "other");
+    await expect(
+      ensureWallet({ relayUrl: "http://relay", network: "canton:testnet", relay: relay as never })
+    ).rejects.toThrow(OnboardingTopologyMismatchError);
+    expect(loadWallet()).toBeNull();
+  });
+
+  it("refuses a finalized party renamed inside our own namespace", async () => {
+    const relay = namingRelay((h) => h, (p) => `other::${p.split("::")[1]}`);
+    await expect(
+      ensureWallet({ relayUrl: "http://relay", network: "canton:testnet", relay: relay as never, partyHint: "ftp-treasury" })
+    ).rejects.toThrow(OnboardingTopologyMismatchError);
+    // Not saved as ready: the key and the signed bundle stay pending for a resume.
+    expect(() => loadWallet()).toThrow(PendingOnboardingError);
+  });
+
+  it("restores a named wallet under its own name, without a second allocate", async () => {
+    const key = generateAgentKey();
+    const relay = namingRelay((h) => h);
+    const w = await ensureWallet({
+      relayUrl: "http://relay",
+      network: "canton:testnet",
+      relay: relay as never,
+      key,
+      restore: true,
+      partyHint: "ftp-treasury",
+    });
+    expect(w.party).toBe(`ftp-treasury::${relay.built().publicKeyFingerprint}`);
+    expect(relay.onboardFinalize).not.toHaveBeenCalled();
   });
 });

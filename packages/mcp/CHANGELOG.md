@@ -1,5 +1,31 @@
 # @ftptech/canton-x402-mcp
 
+## 2.10.0
+
+### Minor Changes
+
+- Uses `@ftptech/canton-agent-wallet` 2.12.0: co-validated onboarding, a wallet created in two steps that
+  keeps its key if the relay does not confirm (the next tool call finishes it), and a MainNet check of who
+  hosts the party.
+- The server instructions and the README no longer promise a starter grant.
+
+## 2.9.0
+
+### Minor Changes
+
+- Uses `@ftptech/canton-agent-wallet` 2.11.0: HANDL.
+
+## 2.8.0
+
+### Minor Changes
+
+- Uses `@ftptech/canton-agent-wallet` 2.10.0: TRKXRWA, BETH and cSOL, and its swap checks (pool tokens
+  by issuer, the Cantex quote's token, the ticket's venue, the CC preapproval before a Cantex sale).
+- `swap` books a CC preapproval's fee in the spend ledger and says when the fee is unknown. It runs
+  the free CC preapproval check before buying a Cantex ticket, and keeps the routing notes in an error.
+- `swap_quote` names a refused pool that trades another issuer's token of the same name, and Cantex's
+  50 CC minimum, and its pool list says that `swap` checks a pool's tokens by issuer.
+
 ## 2.7.3
 
 ### Patch Changes

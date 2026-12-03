@@ -1,0 +1,52 @@
+// The synchronizer connectivity calls with the connection config kept as raw bytes: `ModifySynchronizer`
+// replaces the whole config, and a client on older protos would drop the fields a newer node added. Same
+// package and service name as the real service (the node routes on them); loaded apart from ../proto.
+syntax = "proto3";
+package com.digitalasset.canton.admin.participant.v30;
+
+service SynchronizerConnectivityService {
+  rpc ListConnectedSynchronizers(RawListConnectedSynchronizersRequest) returns (RawListConnectedSynchronizersResponse);
+  rpc DisconnectAllSynchronizers(RawDisconnectAllSynchronizersRequest) returns (RawDisconnectAllSynchronizersResponse);
+  rpc ReconnectSynchronizers(RawReconnectSynchronizersRequest) returns (RawReconnectSynchronizersResponse);
+  rpc ListRegisteredSynchronizers(RawListRegisteredSynchronizersRequest) returns (RawListRegisteredSynchronizersResponse);
+  rpc ModifySynchronizer(RawModifySynchronizerRequest) returns (RawModifySynchronizerResponse);
+}
+
+message RawListRegisteredSynchronizersRequest {
+  bool all_statuses = 1;
+}
+
+message RawListRegisteredSynchronizersResponse {
+  message Result {
+    bytes config = 1;
+    bool connected = 2;
+    optional string physical_synchronizer_id = 3;
+  }
+  repeated Result results = 1;
+}
+
+message RawModifySynchronizerRequest {
+  optional string physical_synchronizer_id = 1;
+  bytes new_config = 2;
+  int32 sequencer_connection_validation = 3;
+}
+
+message RawModifySynchronizerResponse {}
+
+// The rest of what the driver calls on this service, so a test node can serve the whole service from this one file.
+message RawListConnectedSynchronizersRequest {}
+message RawListConnectedSynchronizersResponse {
+  message Result {
+    string synchronizer_alias = 1;
+    string synchronizer_id = 2;
+    string physical_synchronizer_id = 3;
+    bool healthy = 4;
+  }
+  repeated Result connected_synchronizers = 1;
+}
+message RawDisconnectAllSynchronizersRequest {}
+message RawDisconnectAllSynchronizersResponse {}
+message RawReconnectSynchronizersRequest {
+  bool ignore_failures = 1;
+}
+message RawReconnectSynchronizersResponse {}

@@ -66,7 +66,9 @@ vi.mock("@ftptech/canton-agent-wallet", async (importOriginal) => {
         await (opts["payingFetch"] as () => Promise<unknown>)();
         if (ticketThrowsAfterFee) throw new Error("swap: endpoint https://swap.test/swap failed (HTTP 500)");
       }
-      return { ticket: ticketQueue.shift() ?? ticket, notes: [{ level: "warn", text: "routed note" }] };
+      const note = { level: "warn" as const, text: "routed note" };
+      (opts["onNote"] as ((n: typeof note) => void) | undefined)?.(note);
+      return { ticket: ticketQueue.shift() ?? ticket, notes: [note] };
     },
     executeSwap: async (opts: Record<string, unknown>) => {
       calls.execute.push(opts);
@@ -286,6 +288,45 @@ describe("swap tool", () => {
     const led = readLedger(home, Date.now());
     expect(led.spentTodayCC).toBeCloseTo(0.01, 8);
     expect(led.lifetimeClaimedCC).toBeCloseTo(24.94 + 0.01, 8);
+  });
+
+  it("token -> CC on Cantex that first created the CC preapproval books its fee and says so", async () => {
+    ticket = { ...ticket, quote: "54", minOutput: "53", memoValue: "CC", inInstrument: USDCX, outInstrument: null };
+    executeResult = {
+      ...executeResult,
+      delivered: "54.5",
+      ccPreapproval: { updateId: "1220pre", feeCC: "0.9900000000", expiresAt: "2026-12-29T00:00:00.000Z" },
+    };
+    calls.balances = ["20", "19.99", "73.5"];
+    const r = await swap({ allowDomains: "*", fundedCeiling: true, dailyCap: 5 }, { in: "USDCx", out: "CC", amount: "5", venue: "cantex" });
+    expect(r.isError).toBe(false);
+    expect(r.text).toContain("created this wallet's CC preapproval first");
+    expect(r.text).toContain("fee 0.9900000000 CC");
+    expect(r.text).toContain("updateId 1220pre");
+    const led = readLedger(home, Date.now());
+    expect(led.spentTodayCC).toBeCloseTo(0.01 + 0.99, 8);
+    expect(led.lifetimeOutCC).toBeCloseTo(0.01 + 0.99, 8);
+  });
+
+  it("a preapproval fee that could not be read is said, and not booked", async () => {
+    ticket = { ...ticket, quote: "54", minOutput: "53", memoValue: "CC", inInstrument: USDCX, outInstrument: null };
+    executeResult = {
+      ...executeResult,
+      delivered: "54.5",
+      ccPreapproval: { updateId: "1220pre", expiresAt: "2026-12-29T00:00:00.000Z" },
+    };
+    calls.balances = ["20", "19.99", "73.5"];
+    const r = await swap({ allowDomains: "*", fundedCeiling: true, dailyCap: 5 }, { in: "USDCx", out: "CC", amount: "5", venue: "cantex" });
+    expect(r.text).toContain("fee unknown (a balance read failed, so it is not in the spend ledger)");
+    expect(readLedger(home, Date.now()).spentTodayCC).toBeCloseTo(0.01, 8);
+  });
+
+  it("the CC preapproval check is handed to the router, and a refusal keeps the routing notes", async () => {
+    executeThrows = true;
+    const r = await swap(open, { in: "CC", out: "USDCx", amount: "60" });
+    expect(r.isError).toBe(true);
+    expect(typeof calls.resolveTicket[calls.resolveTicket.length - 1]!["checkCcPreapproval"]).toBe("function");
+    expect(r.text).toContain("routed note");
   });
 
   it("neither leg CC: refused under any per-tx/daily cap, allowed when none is set", async () => {

@@ -241,6 +241,10 @@ export function formatPools(rows: readonly PoolRow[], f: PoolFilter): string {
   group("Token to token: swap refuses these while a CC limit is set (swap through CC)", noCcLeg);
   group("swap cannot trade (tokens this wallet does not know)", unknown);
   if (hits.length > MAX_POOLS_LISTED) lines.push("", `${hits.length - MAX_POOLS_LISTED} more; narrow the list with in.`);
+  // The list matches tokens by name; swap also checks the issuer.
+  if (tradable.length > 0) {
+    lines.push("", "Before it sends, swap checks a pool's tokens by issuer too, and refuses, at no cost, a pool that trades another issuer's token of the same name.");
+  }
   return lines.join("\n");
 }
 
@@ -262,6 +266,11 @@ export function venueReason(e: unknown): string {
   if (/no Tradecraft pool for the pair/i.test(m)) return "no pool for this pair";
   if (/cannot resolve the DSO party/i.test(m)) return "no DSO party is pinned for this network";
   if (/does not identify the requested output/i.test(m)) return "it quoted a different token (refused)";
+  if (/minimum ticket size/i.test(m)) return "below its minimum of 50 CC or the equivalent";
+  if (/pool trades .* this wallet means/i.test(m)) return "its pool trades a different token of that name (refused)";
+  if (/Cantex would deliver/i.test(m)) return "it quoted a different token (refused)";
+  if (/has no .* pool \(HTTP 404\)/i.test(m)) return "no pool for this pair";
+  if (/could not read which tokens/i.test(m)) return "its pool data could not be read";
   if (/could not quote after/i.test(m)) return "no quote after several tries";
   const http = /HTTP (\d{3})/.exec(m);
   if (http) return `HTTP ${http[1]}`;

@@ -14,6 +14,7 @@
  */
 import { resolveSwapSymbol, KNOWN_INSTRUMENTS } from "./registry-parties.js";
 import {
+  assertTradecraftPoolInstruments,
   buildLocalTicket,
   buildCantexTicket,
   fetchTicketFromEndpoint,
@@ -144,6 +145,10 @@ export interface ResolveSwapTicketOpts {
    *  path is actually taken, so a direct or auto swap never constructs one (and
    *  never pays a fee). The caller bounds it (maxPaymentValue / expectedPayTo). */
   payingFetch?: () => Promise<typeof globalThis.fetch>;
+  /** The free CC preapproval check (checkCantexCcPreapproval) for a Cantex
+   *  sale whose output is CC. Run before buying such a ticket (a throw refuses
+   *  before the fee), and by auto before quoting (a throw leaves Cantex out). */
+  checkCcPreapproval?: () => Promise<void>;
   /** Streamed advisory lines, in the order they happen (also returned in
    *  `notes`). The CLI prints them as they come; a tool collects them. */
   onNote?: (note: SwapNote) => void;
@@ -153,6 +158,7 @@ export interface ResolveSwapTicketOpts {
     buildCantexTicket?: typeof buildCantexTicket;
     buildLocalTicket?: typeof buildLocalTicket;
     fetchTicketFromEndpoint?: typeof fetchTicketFromEndpoint;
+    assertTradecraftPoolInstruments?: typeof assertTradecraftPoolInstruments;
   };
 }
 
@@ -172,11 +178,10 @@ export interface ResolvedSwapTicket {
  *  - `cantex` (default): a CC input below Cantex's minimum, or a Cantex quote
  *    failure, routes to Tradecraft — unless the caller named cantex explicitly,
  *    in which case it is an error. A token input routes to Tradecraft unless
- *    cantex is named (Cantex has left token sells unaccepted).
+ *    a venue is named.
  *  - `tradecraft`: Tradecraft only.
  *  - `auto`: FREE direct quotes from every eligible venue, best expected output
  *    wins; one venue erroring uses the other. Never pays the endpoint fee.
- *    Cantex is not eligible for a token input.
  */
 export async function resolveSwapTicket(
   opts: ResolveSwapTicketOpts
@@ -187,6 +192,7 @@ export async function resolveSwapTicket(
     buildCantexTicket,
     buildLocalTicket,
     fetchTicketFromEndpoint,
+    assertTradecraftPoolInstruments,
     ...opts.deps,
   };
   const notes: SwapNote[] = [];
@@ -210,11 +216,13 @@ export async function resolveSwapTicket(
   // the default/auto paths fall back to Tradecraft if it still cannot quote.
   const inputIsCC = intent.inInstrument === null;
   const cantexRuledOut = inputIsCC && Number(amount) < CANTEX_MIN_INPUT_CC;
-  // A token input reaches Cantex as a two-step offer, and Cantex has left such
-  // offers unaccepted (MainNet, 24.10: eXAG and cETH sells, input locked until
-  // the offer was withdrawn). Until that path is confirmed, a token input goes
-  // to Tradecraft unless the caller names cantex, and auto does not quote it.
-  const cantexTokenSell = !inputIsCC;
+  // A token sold for CC reaches Cantex as a two-step offer, and Cantex takes it
+  // only from a wallet with a CC TransferPreapproval (MainNet: eXAG and cETH
+  // sells on 24.10 and a BETH sell on 29.11 sat untaken without one; BETH, cSOL,
+  // TRKXRWA and USDCx sells filled with one). executeSwap creates that
+  // preapproval before the send, so auto quotes Cantex for a token input too.
+  // With no venue named a token input still goes to Tradecraft first, as before.
+  const tokenInput = !inputIsCC;
 
   const resolveDirect = async (v: SwapVenue): Promise<SwapTicket> => {
     if (v === "cantex") {
@@ -240,6 +248,7 @@ export async function resolveSwapTicket(
     return d.buildLocalTicket({
       tradecraftApi,
       ammCid: trustedAmmCid,
+      dsoParty: opts.dsoParty,
       ...(memoKey ? { memoKey } : {}),
       inSymbol: intent.inCanon,
       outSymbol: intent.outCanon,
@@ -281,16 +290,36 @@ export async function resolveSwapTicket(
   // which pays no fee, may still try.
   const tcMin = tradecraftMinInput(intent.inCanon);
   const belowTcMin = tcMin !== undefined && Number(amount) < tcMin;
-  const resolveOne = (v: SwapVenue): Promise<SwapTicket> => {
+  const resolveOne = async (v: SwapVenue): Promise<SwapTicket> => {
     if (opts.direct) return resolveDirect(v);
     if (v === "tradecraft" && belowTcMin) {
-      return Promise.reject(
-        new Error(
-          `swap: ${amount} ${intent.inCanon} is below Tradecraft's advertised minimum of ${tcMin} ${intent.inCanon}, ` +
-            `so the pool would not take it and the ticket fee would be lost. Nothing was paid. ` +
-            `To try anyway without a ticket, swap direct (CLI --direct, MCP direct: true).`
-        )
+      throw new Error(
+        `swap: ${amount} ${intent.inCanon} is below Tradecraft's advertised minimum of ${tcMin} ${intent.inCanon}, ` +
+          `so the pool would not take it and the ticket fee would be lost. Nothing was paid. ` +
+          `To try anyway without a ticket, swap direct (CLI --direct, MCP direct: true).`
       );
+    }
+    if (v === "tradecraft") {
+      // Free, and before the fee: a ticket for a pool that trades another
+      // registrar's token would be paid for and then refused.
+      const checked = await d.assertTradecraftPoolInstruments({
+        tradecraftApi: env.CANTON_AGENT_TRADECRAFT_API ?? DEFAULT_TRADECRAFT_API,
+        inSymbol: intent.inCanon,
+        outSymbol: intent.outCanon,
+        inInstrument: intent.inInstrument,
+        outInstrument: intent.outInstrument,
+        dsoParty: opts.dsoParty,
+      });
+      if (checked === "unverified") {
+        note(
+          "warn",
+          `Tradecraft did not answer which tokens the ${intent.inCanon}/${intent.outCanon} pool trades; ` +
+            `this pair is in the wallet's built-in table, so the swap goes ahead`
+        );
+      }
+    } else if (intent.outInstrument === null && opts.checkCcPreapproval) {
+      // A Cantex sale for CC: the preapproval check is free, the ticket is not.
+      await opts.checkCcPreapproval();
     }
     return resolveEndpoint(v);
   };
@@ -300,7 +329,19 @@ export async function resolveSwapTicket(
     // Compare FREE direct quotes from eligible venues and pick the better output
     // (auto never pays the endpoint fee twice). One venue erroring uses the other.
     const candidates: SwapVenue[] = [];
-    if (!cantexRuledOut && !cantexTokenSell) candidates.push("cantex");
+    // A sale for CC on Cantex needs the wallet's CC preapproval, or CC to
+    // create one. When the free check says no, Cantex is left out rather than
+    // chosen and then refused.
+    let cantexOut: string | undefined;
+    if (!cantexRuledOut && tokenInput && intent.outInstrument === null && opts.checkCcPreapproval) {
+      try {
+        await opts.checkCcPreapproval();
+      } catch (e) {
+        cantexOut = (e instanceof Error ? e.message : String(e)).replace(/^swap: /, "").slice(0, 200);
+      }
+    }
+    if (cantexOut !== undefined) note("info", `auto: Cantex left out (${cantexOut})`);
+    else if (!cantexRuledOut) candidates.push("cantex");
     candidates.push("tradecraft");
     const settled = await Promise.allSettled(candidates.map(resolveDirect));
     const ok = settled
@@ -323,15 +364,23 @@ export async function resolveSwapTicket(
     };
     ok.sort((a, b) => q(b) - q(a));
     ticket = ok[0]!;
+    // Say why a venue had no quote: a refused pool is something to know.
+    const skipped = settled.flatMap((r, i) =>
+      r.status === "rejected"
+        ? [`${candidates[i]}: ${(r.reason instanceof Error ? r.reason.message : String(r.reason)).replace(/^swap: /, "").slice(0, 320)}`]
+        : []
+    );
     note(
       "info",
-      `auto: ${ok.map((t) => `${t.venue} ~${t.quote}`).join(", ")} -> chose ${ticket.venue}`
+      `auto: ${ok.map((t) => `${t.venue} ~${t.quote}`).join(", ")} -> chose ${ticket.venue}` +
+        (skipped.length > 0 ? ` (no quote from ${skipped.join("; ")})` : "")
     );
   } else if (opts.venue === "cantex") {
-    if (cantexTokenSell && !opts.venueExplicit) {
+    if (tokenInput && !opts.venueExplicit) {
       note(
         "warn",
-        `Cantex has left token sells unaccepted; routing ${intent.inCanon} to Tradecraft (name the cantex venue to use it anyway)`
+        `a token input goes to Tradecraft unless a venue is named; routing ${intent.inCanon} to Tradecraft ` +
+          `(name the cantex or auto venue to sell on Cantex)`
       );
       ticket = await resolveOne("tradecraft");
     } else if (cantexRuledOut) {
@@ -347,11 +396,11 @@ export async function resolveSwapTicket(
       // the error. A failed quote sends NO funds, so this cannot strand.
       try {
         ticket = await resolveOne("cantex");
-        if (cantexTokenSell) {
+        if (tokenInput) {
           note(
-            "warn",
-            `Cantex has left token sells unaccepted: if it does not take this ${intent.inCanon}, it stays locked in the offer ` +
-              `until the offer expires and claim returns it`
+            "info",
+            `the ${intent.inCanon} goes to Cantex as an offer: if Cantex does not take it, it stays locked in the offer ` +
+              `until the offer expires (about 10 minutes) and claim returns it`
           );
         }
       } catch (e) {

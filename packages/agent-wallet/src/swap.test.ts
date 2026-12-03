@@ -11,6 +11,8 @@ import {
   fetchTicketFromEndpoint,
   assertTicketMatchesIntent,
   executeSwap,
+  assertTradecraftPoolInstruments,
+  cantexCcPreapprovalPlan,
   CANTEX_CONNECT_PARTY,
   type SwapTicket,
 } from "./swap.js";
@@ -25,9 +27,19 @@ const DSO = "DSO::1220b1431ef217342db44d516bb9befde802be7d8899637d290895fa58880f
  *  given by its CANONICAL order [A, B] — emitted as lp_token_name "TC A/B LP" and
  *  with token1/token2 DELIBERATELY REVERSED, to prove the parser trusts the LP
  *  name (the pool-party order), not token1/token2. */
-function mockTradecraft(pools: Array<[string, string]>, userGets: number) {
+function mockTradecraft(
+  pools: Array<[string, string]>,
+  userGets: number,
+  amm: Record<string, { admin: string; id: string }> = {}
+) {
+  const leg = (sym: string) => amm[sym] ?? (sym === "CC" ? { admin: DSO, id: "Amulet" } : { admin: "reg::1220", id: sym });
   return (async (input: RequestInfo | URL) => {
     const u = String(input);
+    const d = /\/v1\/disclosures\/([^/]+)\/([^/?]+)$/.exec(u);
+    if (d) {
+      const [a, b] = [decodeURIComponent(d[1]!), decodeURIComponent(d[2]!)];
+      return new Response(JSON.stringify({ amm_data: { instrument1: leg(a), instrument2: leg(b) } }), { status: 200 });
+    }
     if (u.includes("/v1/pools")) {
       return new Response(
         JSON.stringify({
@@ -178,7 +190,7 @@ describe("buildLocalTicket", () => {
       amount: "6",
       slippagePct: 1,
       inInstrument: null,
-      outInstrument: null,
+      outInstrument: { admin: "reg::1220", id: "USDCx" },
       fetchImpl: mockTradecraft([["CC", "USDCx"]], 0.7),
     });
     expect(t.memoKey).toBeUndefined();
@@ -187,17 +199,17 @@ describe("buildLocalTicket", () => {
   });
 
   it("throws when the pair has no pool (and no hardcoded fallback)", async () => {
-    // HANDL has no fallback entry, so a /pools miss must surface as an error.
+    // HECTO has no fallback entry, so a /pools miss must surface as an error.
     await expect(
       buildLocalTicket({
         tradecraftApi: "https://api.tradecraft.fi",
         ammCid: AMM,
         inSymbol: "CC",
-        outSymbol: "HANDL",
+        outSymbol: "HECTO",
         amount: "6",
         slippagePct: 1,
         inInstrument: null,
-        outInstrument: { admin: "reg::1220", id: "HANDL" },
+        outInstrument: { admin: "reg::1220", id: "HECTO" },
         fetchImpl: mockTradecraft([["CC", "USDCx"]], 1),
       })
     ).rejects.toThrow(/no Tradecraft pool/);
@@ -231,11 +243,11 @@ describe("buildLocalTicket", () => {
         tradecraftApi: "https://api.tradecraft.fi",
         ammCid: AMM,
         inSymbol: "CC",
-        outSymbol: "HANDL",
+        outSymbol: "HECTO",
         amount: "6",
         slippagePct: 1,
         inInstrument: null,
-        outInstrument: { admin: "reg::1220", id: "HANDL" },
+        outInstrument: { admin: "reg::1220", id: "HECTO" },
         fetchImpl,
         quoteAttempts: 1,
       })
@@ -262,6 +274,33 @@ describe("buildLocalTicket", () => {
     expect(t.poolParty).toBe(`tc-swp_CC-USDCx::${AMM}`);
     expect(t.memoKey).toBeUndefined(); // no quote -> no enforced min -> market fill
     expect(t.quote).toMatch(/unavailable/);
+  });
+
+  it("falls back to the CC/HANDL pool party (lp name order 'TC CC/HANDL LP') when /pools is down, both directions", async () => {
+    const down = (async () =>
+      new Response("down", { status: 503 })) as unknown as typeof globalThis.fetch;
+    const HANDL = {
+      admin: "handl-issuer::12207ac147ad3e95894e7a507da3f04a819e8996f0bdf31c084ab3b77e51746b03cf",
+      id: "HANDL",
+    };
+    for (const [inSymbol, outSymbol, amount, inInstrument, outInstrument] of [
+      ["CC", "HANDL", "6", null, HANDL],
+      ["HANDL", "CC", "100", HANDL, null],
+    ] as const) {
+      const t = await buildLocalTicket({
+        tradecraftApi: "https://api.tradecraft.fi",
+        ammCid: AMM,
+        inSymbol,
+        outSymbol,
+        amount,
+        slippagePct: 1,
+        inInstrument,
+        outInstrument,
+        fetchImpl: down,
+        quoteAttempts: 1,
+      });
+      expect(t.poolParty).toBe(`tc-swp_CC-HANDL::${AMM}`);
+    }
   });
 
   it("fails closed when memoKey requests slippage protection but /pools is down (no quote)", async () => {
@@ -379,6 +418,7 @@ describe("fetchTicketFromEndpoint", () => {
       inInstrument: null,
       outInstrument: USDCX,
       trustedAmmCid: AMM,
+      venue: "tradecraft",
     });
     expect(t.poolParty).toBe(`tc-swp_USDCx-CC::${AMM}`);
   });
@@ -396,6 +436,7 @@ describe("fetchTicketFromEndpoint", () => {
         inInstrument: null,
         outInstrument: USDCX,
         trustedAmmCid: AMM,
+        venue: "tradecraft",
       })
     ).rejects.toThrow(/not the trusted CC\/USDCx pool/);
   });
@@ -412,6 +453,7 @@ describe("fetchTicketFromEndpoint", () => {
         inInstrument: null,
         outInstrument: USDCX,
         trustedAmmCid: AMM,
+        venue: "tradecraft",
       })
     ).rejects.toThrow(/not the trusted/);
   });
@@ -429,6 +471,7 @@ describe("fetchTicketFromEndpoint", () => {
         inInstrument: null,
         outInstrument: USDCX,
         trustedAmmCid: AMM,
+        venue: "tradecraft",
       })
     ).rejects.toThrow(/different input instrument/);
   });
@@ -445,6 +488,7 @@ describe("fetchTicketFromEndpoint", () => {
         inInstrument: null,
         outInstrument: USDCX,
         trustedAmmCid: AMM,
+        venue: "tradecraft",
       })
     ).rejects.toThrow(/non-numeric minOutput/);
   });
@@ -463,8 +507,28 @@ describe("fetchTicketFromEndpoint", () => {
         inInstrument: null,
         outInstrument: USDCX,
         trustedAmmCid: AMM,
+        venue: "tradecraft",
       })
     ).rejects.toThrow(/HTTP 502/);
+  });
+
+  it("REFUSES a ticket for another venue than the one asked for (the pool check ran for the asked venue only)", async () => {
+    await expect(
+      fetchTicketFromEndpoint({
+        swapUrl: "https://swap.example",
+        inSymbol: "CC",
+        outSymbol: "USDCx",
+        amount: "60",
+        slippagePct: 1,
+        // asked for Cantex, answered with a Tradecraft pool ticket
+        payingFetch: endpointReturning({ ...goodTicket }),
+        inInstrument: null,
+        outInstrument: USDCX,
+        trustedAmmCid: AMM,
+        trustedCantexParty: CANTEX,
+        venue: "cantex",
+      } as Parameters<typeof fetchTicketFromEndpoint>[0])
+    ).rejects.toThrow(/answered a cantex request with a tradecraft ticket — refusing/);
   });
 });
 
@@ -813,7 +877,7 @@ describe("buildCantexTicket", () => {
     (async (_url: string, init?: RequestInit) => {
       captured.body = JSON.parse(String(init?.body));
       return new Response(
-        JSON.stringify({ memo: "USDXLR", returned: { amount: "4.4045241893" } }),
+        JSON.stringify({ memo: "USDXLR", returned: { amount: "4.4045241893", instrument_id: "USDXLR", instrument_admin: XLR.admin } }),
         { status: 200 }
       );
     }) as unknown as typeof globalThis.fetch;
@@ -870,7 +934,7 @@ describe("buildCantexTicket", () => {
         return new Response("unable to determine CC-equivalent input size", { status: 400 });
       }
       return new Response(
-        JSON.stringify({ memo: "CC", returned: { amount: "4.40" } }),
+        JSON.stringify({ memo: "CC", returned: { amount: "4.40", instrument_id: "Amulet", instrument_admin: DSO } }),
         { status: 200 }
       );
     }) as unknown as typeof globalThis.fetch;
@@ -1008,5 +1072,415 @@ describe("assertTicketMatchesIntent — Tradecraft slippage-strip guard", () => 
     expect(() =>
       assertTicketMatchesIntent({ ...tcBase, memoKey: "evil/key" }, tcExpect)
     ).toThrow(/unexpected Tradecraft memo key/);
+  });
+});
+
+describe("assertTradecraftPoolInstruments: the pool must trade the wallet's instruments", () => {
+  const CSOL = { admin: "rails-csol::1220422e7e9e1ec4a30bd850c92ff5fd1fcac1eddb694aa202ce9b75c5e4f31a0058", id: "cSOL" };
+  const OTHER_CSOL = { admin: "rails-csol::12200350ba6e96e3b701c3048b5aa013a8c1c08833e8ebf54339cff581055c29003a", id: "cSOL" };
+  const USDCX = { admin: "reg::1220", id: "USDCx" };
+  const disclosing = (i1: unknown, i2: unknown, status = 200): typeof globalThis.fetch =>
+    (async () => new Response(JSON.stringify({ amm_data: { instrument1: i1, instrument2: i2 } }), { status })) as unknown as typeof globalThis.fetch;
+  const failing = (status: number): typeof globalThis.fetch =>
+    (async () => new Response("down", { status })) as unknown as typeof globalThis.fetch;
+  const check = (over: Record<string, unknown>) =>
+    assertTradecraftPoolInstruments({
+      tradecraftApi: "https://api.tradecraft.fi",
+      inSymbol: "CC",
+      outSymbol: "USDCx",
+      inInstrument: null,
+      outInstrument: USDCX,
+      dsoParty: DSO,
+      attempts: 1,
+      ...over,
+    } as Parameters<typeof assertTradecraftPoolInstruments>[0]);
+
+  it("passes a pool that trades exactly the two instruments, in either order", async () => {
+    await expect(check({ fetchImpl: disclosing({ admin: DSO, id: "Amulet" }, USDCX) })).resolves.toBe("verified");
+    await expect(check({ fetchImpl: disclosing(USDCX, { admin: DSO, id: "Amulet" }) })).resolves.toBe("verified");
+  });
+
+  it("asks for the pool by the swap's two symbols", async () => {
+    const urls: string[] = [];
+    const f = (async (u: string) => {
+      urls.push(String(u));
+      return new Response(JSON.stringify({ amm_data: { instrument1: { admin: DSO, id: "Amulet" }, instrument2: CSOL } }));
+    }) as unknown as typeof globalThis.fetch;
+    await check({ outSymbol: "cSOL", outInstrument: CSOL, fetchImpl: f });
+    expect(urls).toEqual(["https://api.tradecraft.fi/v1/disclosures/CC/cSOL"]);
+  });
+
+  it("refuses a pool that trades another registrar's token under the same symbol (CC/cSOL)", async () => {
+    await expect(
+      check({ outSymbol: "cSOL", outInstrument: CSOL, fetchImpl: disclosing({ admin: DSO, id: "Amulet" }, OTHER_CSOL) })
+    ).rejects.toThrow(
+      /^swap: the Tradecraft CC\/cSOL pool trades cSOL from rails-csol::12200350ba[0-9a-f]+, not the cSOL from rails-csol::1220422e[0-9a-f]+ this wallet means — refusing to send\. Cantex may trade this token: name the cantex venue \(50 CC or more\)$/
+    );
+  });
+
+  it("refuses a pool whose CC leg is not Amulet under the trusted DSO", async () => {
+    await expect(
+      check({ fetchImpl: disclosing({ admin: "DSO::1220fake", id: "Amulet" }, USDCX) })
+    ).rejects.toThrow(/refusing to send/);
+  });
+
+  it("checks only the CC leg's id when no DSO is known", async () => {
+    await expect(
+      check({ dsoParty: undefined, fetchImpl: disclosing({ admin: "DSO::1220any", id: "Amulet" }, USDCX) })
+    ).resolves.toBe("verified");
+  });
+
+  it("refuses when Tradecraft has no such pool (4xx) or names no instruments", async () => {
+    await expect(check({ fetchImpl: failing(404) })).rejects.toThrow(/has no CC\/USDCx pool \(HTTP 404\)/);
+    // A refusal other than 404 or a rate limit is not an answer about the pool.
+    await expect(check({ fetchImpl: failing(403) })).rejects.toThrow(/refused the CC\/USDCx pool check \(HTTP 403\)/);
+    await expect(check({ fetchImpl: disclosing(undefined, undefined) })).rejects.toThrow(/did not say which tokens/);
+    await expect(check({ fetchImpl: disclosing({ admin: DSO }, USDCX) })).rejects.toThrow(/did not say which tokens/);
+  });
+
+  it("Tradecraft unreachable: a fallback-table pair passes unverified, any other pair refuses", async () => {
+    await expect(check({ fetchImpl: failing(503) })).resolves.toBe("unverified");
+    await expect(check({ fetchImpl: failing(429) })).resolves.toBe("unverified");
+    const notJson = (async () => new Response("<html>challenge</html>", { status: 200 })) as unknown as typeof globalThis.fetch;
+    await expect(check({ fetchImpl: notJson })).resolves.toBe("unverified");
+    await expect(check({ outSymbol: "cSOL", outInstrument: CSOL, fetchImpl: notJson })).rejects.toThrow(/not JSON/);
+    await expect(
+      check({ outSymbol: "cSOL", outInstrument: CSOL, fetchImpl: failing(503) })
+    ).rejects.toThrow(/could not read which tokens the Tradecraft CC\/cSOL pool trades \(HTTP 503\)/);
+    const offline = (async () => {
+      throw new Error("ECONNRESET");
+    }) as unknown as typeof globalThis.fetch;
+    await expect(check({ fetchImpl: offline })).resolves.toBe("unverified");
+    await expect(check({ outSymbol: "cSOL", outInstrument: CSOL, fetchImpl: offline })).rejects.toThrow(/ECONNRESET/);
+  });
+
+  it("retries a 5xx before deciding", async () => {
+    let n = 0;
+    const flaky = (async () => {
+      n++;
+      return n < 2
+        ? new Response("busy", { status: 503 })
+        : new Response(JSON.stringify({ amm_data: { instrument1: { admin: DSO, id: "Amulet" }, instrument2: USDCX } }));
+    }) as unknown as typeof globalThis.fetch;
+    vi.useFakeTimers();
+    const p = check({ attempts: 3, fetchImpl: flaky });
+    await vi.runAllTimersAsync();
+    vi.useRealTimers();
+    await expect(p).resolves.toBe("verified");
+    expect(n).toBe(2);
+  });
+});
+
+describe("buildLocalTicket refuses a pool that trades another registrar's token", () => {
+  it("CC -> cSOL against Tradecraft's CC/cSOL pool, which trades the other cSOL", async () => {
+    const CSOL = { admin: "rails-csol::1220422e7e9e1ec4a30bd850c92ff5fd1fcac1eddb694aa202ce9b75c5e4f31a0058", id: "cSOL" };
+    const OTHER = { admin: "rails-csol::12200350ba6e96e3b701c3048b5aa013a8c1c08833e8ebf54339cff581055c29003a", id: "cSOL" };
+    await expect(
+      buildLocalTicket({
+        tradecraftApi: "https://api.tradecraft.fi",
+        ammCid: AMM,
+        inSymbol: "CC",
+        outSymbol: "cSOL",
+        amount: "6",
+        slippagePct: 1,
+        inInstrument: null,
+        outInstrument: CSOL,
+        dsoParty: DSO,
+        fetchImpl: mockTradecraft([["CC", "cSOL"]], 0.006, { cSOL: OTHER }),
+      })
+    ).rejects.toThrow(/refusing to send/);
+  });
+
+  it("passes the same pair when the pool trades the wallet's cSOL", async () => {
+    const CSOL = { admin: "rails-csol::1220422e7e9e1ec4a30bd850c92ff5fd1fcac1eddb694aa202ce9b75c5e4f31a0058", id: "cSOL" };
+    const t = await buildLocalTicket({
+      tradecraftApi: "https://api.tradecraft.fi",
+      ammCid: AMM,
+      inSymbol: "USDXLR",
+      outSymbol: "cSOL",
+      amount: "6",
+      slippagePct: 1,
+      inInstrument: { admin: "reg::1220", id: "USDXLR" },
+      outInstrument: CSOL,
+      dsoParty: DSO,
+      fetchImpl: mockTradecraft([["USDXLR", "cSOL"]], 0.04, { cSOL: CSOL }),
+    });
+    expect(t.poolParty).toBe(`tc-swp_USDXLR-cSOL::${AMM}`);
+  });
+});
+
+describe("buildCantexTicket binds the quote's returned instrument", () => {
+  const CSOL = { admin: "rails-csol::1220422e7e9e1ec4a30bd850c92ff5fd1fcac1eddb694aa202ce9b75c5e4f31a0058", id: "cSOL" };
+  const quoting = (returned: Record<string, unknown>, memo = "cSOL"): typeof globalThis.fetch =>
+    (async () => new Response(JSON.stringify({ memo, returned }), { status: 200 })) as unknown as typeof globalThis.fetch;
+  const build = (f: typeof globalThis.fetch) =>
+    buildCantexTicket({
+      connectUrl: "u",
+      cantexParty: CANTEX,
+      dsoParty: DSO,
+      inSymbol: "CC",
+      outSymbol: "cSOL",
+      amount: "60",
+      slippagePct: 1,
+      inInstrument: null,
+      outInstrument: CSOL,
+      fetchImpl: f,
+    });
+
+  it("refuses a quote that routes to another token under the requested memo (seen live: cSOL quoted as USDCx)", async () => {
+    await expect(
+      build(quoting({ amount: "3.97", instrument_id: "USDCx", instrument_admin: "decentralized-usdc-interchain-rep::1220" }))
+    ).rejects.toThrow(/Cantex would deliver USDCx .* not cSOL from rails-csol::1220422e.*refusing to send/);
+  });
+
+  it("refuses the same symbol from another registrar, and a quote that names no instrument", async () => {
+    await expect(
+      build(quoting({ amount: "0.05", instrument_id: "cSOL", instrument_admin: "rails-csol::12200350ba" }))
+    ).rejects.toThrow(/refusing to send/);
+    await expect(build(quoting({ amount: "0.05" }))).rejects.toThrow(/refusing to send/);
+  });
+
+  it("accepts the quote when it returns exactly the requested instrument", async () => {
+    const t = await build(quoting({ amount: "0.0559864770", instrument_id: "cSOL", instrument_admin: CSOL.admin }));
+    expect(t.venue).toBe("cantex");
+    expect(t.memoValue).toBe("cSOL");
+  });
+});
+
+describe("executeSwap: a Cantex sale for CC needs the wallet's CC preapproval", () => {
+  const WALLET = { party: "agent::1220a", privateKeyPkcs8Pem: "x", publicKeyFingerprint: "f", network: "canton:mainnet", relayUrl: "http://r" } as never;
+  const BETH = { admin: "beth-network::1220", id: "BETH" };
+  const sell: SwapTicket = {
+    venue: "cantex",
+    poolParty: CANTEX,
+    minOutput: "50",
+    memoKey: "splice.lfdecentralizedtrust.org/reason",
+    memoValue: "CC",
+    quote: "54",
+    inInstrument: BETH,
+    outInstrument: null,
+  };
+  const inDays = (d: number) => new Date(Date.now() + d * 86_400_000).toISOString();
+  const relayWith = (
+    hasPreapproval: boolean | null,
+    cc: string[],
+    extra: Record<string, unknown> = hasPreapproval === true ? { expiresAt: inDays(20), expired: false } : {},
+    /** What the status reads once a preapproval was created (the poll sees it). */
+    afterCreate: Record<string, unknown> = { hasPreapproval: true, expiresAt: inDays(30), expired: false }
+  ) => {
+    let i = 0;
+    const asked: Array<[string, string | undefined]> = [];
+    const state = { created: false };
+    return {
+      asked,
+      state,
+      relay: {
+        preapprovalStatus: async (party: string, admin: string) => {
+          asked.push([party, admin]);
+          return state.created ? afterCreate : { hasPreapproval, ...extra };
+        },
+        balance: async () => ({ cc: cc[Math.min(i++, cc.length - 1)]! }),
+        holdings: async () => ({ instruments: [], complete: true }),
+      } as never,
+    };
+  };
+  afterEach(() => vi.restoreAllMocks());
+
+  it("creates a 30-day CC preapproval before sending when there is none, and reports its fee", async () => {
+    const send = vi.spyOn(withdrawMod, "withdraw").mockResolvedValue({ updateId: "sent", amount: "0.0024" });
+    vi.spyOn(txMod, "claimAll").mockResolvedValue({ claimed: 0, updateIds: [], skippedExpired: 0, failed: [], skippedUntrusted: [] });
+    const { relay, asked, state } = relayWith(false, ["10.0000000000", "10.0000000000", "9.0100000000"]);
+    const made = vi.spyOn(txMod, "selfProvisionPreapproval").mockImplementation(async () => {
+      state.created = true;
+      return { updateId: "pre-1" };
+    });
+    const t0 = Date.now();
+    const r = await executeSwap({ amount: "0.0024", ticket: sell, wallet: WALLET, relay, hashBinding: {}, waitForOutput: false, sleep: async () => {} });
+    // the check, then one poll that already sees the new preapproval
+    expect(asked).toEqual([["agent::1220a", DSO], ["agent::1220a", DSO]]);
+    expect(made).toHaveBeenCalledTimes(1);
+    const o = made.mock.calls[0]![2]!;
+    expect(o.dso).toBe(DSO);
+    const days = (Date.parse(o.expiresAt!) - t0) / 86_400_000;
+    expect(days).toBeGreaterThan(29.9);
+    expect(days).toBeLessThan(30.1);
+    expect(made.mock.invocationCallOrder[0]!).toBeLessThan(send.mock.invocationCallOrder[0]!);
+    expect(r.ccPreapproval).toMatchObject({ updateId: "pre-1", feeCC: "0.9900000000" });
+  });
+
+  it("skips the preapproval when one exists", async () => {
+    vi.spyOn(withdrawMod, "withdraw").mockResolvedValue({ updateId: "sent", amount: "0.0024" });
+    const made = vi.spyOn(txMod, "selfProvisionPreapproval");
+    const { relay } = relayWith(true, ["10"]);
+    const r = await executeSwap({ amount: "0.0024", ticket: sell, wallet: WALLET, relay, hashBinding: {}, waitForOutput: false });
+    expect(made).not.toHaveBeenCalled();
+    expect(r.ccPreapproval).toBeUndefined();
+  });
+
+  it("refuses before sending when the relay cannot say whether one exists (a second one prepays the fee again)", async () => {
+    const send = vi.spyOn(withdrawMod, "withdraw");
+    const made = vi.spyOn(txMod, "selfProvisionPreapproval");
+    const { relay } = relayWith(null, ["10"]);
+    await expect(
+      executeSwap({ amount: "0.0024", ticket: sell, wallet: WALLET, relay, hashBinding: {}, waitForOutput: false })
+    ).rejects.toThrow(/could not be confirmed.*The swap input was not sent/);
+    expect(made).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("a failed creation stops the swap before the input moves", async () => {
+    const send = vi.spyOn(withdrawMod, "withdraw");
+    vi.spyOn(txMod, "selfProvisionPreapproval").mockRejectedValue(new Error("insufficient funds"));
+    const { relay } = relayWith(false, ["0.5"]);
+    await expect(
+      executeSwap({ amount: "0.0024", ticket: sell, wallet: WALLET, relay, hashBinding: {}, waitForOutput: false })
+    ).rejects.toThrow(/creating one failed \(insufficient funds\).*The swap input was not sent/);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("refuses before sending on a network with no trusted DSO", async () => {
+    const send = vi.spyOn(withdrawMod, "withdraw");
+    const { relay } = relayWith(false, ["10"]);
+    const w = { ...(WALLET as object), network: "canton:devnet" } as never;
+    const prev = process.env.CANTON_AGENT_DSO_PARTY;
+    delete process.env.CANTON_AGENT_DSO_PARTY;
+    try {
+      await expect(
+        executeSwap({ amount: "0.0024", ticket: sell, wallet: w, relay, hashBinding: {}, waitForOutput: false })
+      ).rejects.toThrow(/no trusted DSO party.*The swap input was not sent/);
+    } finally {
+      if (prev !== undefined) process.env.CANTON_AGENT_DSO_PARTY = prev;
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("a Tradecraft sale for CC needs no CC preapproval (its CC comes as an offer the wallet claims)", async () => {
+    vi.spyOn(withdrawMod, "withdraw").mockResolvedValue({ updateId: "sent", amount: "5" });
+    const made = vi.spyOn(txMod, "selfProvisionPreapproval");
+    const { relay, asked } = relayWith(false, ["10"]);
+    const tc: SwapTicket = { ...sell, venue: "tradecraft", poolParty: `tc-swp_CC-USDCx::${AMM}` };
+    await executeSwap({ amount: "5", ticket: tc, wallet: WALLET, relay, hashBinding: {}, waitForOutput: false });
+    expect(asked).toEqual([]);
+    expect(made).not.toHaveBeenCalled();
+  });
+
+  it("renews one that lapses within the hour, and creates one after expiry", async () => {
+    vi.spyOn(withdrawMod, "withdraw").mockResolvedValue({ updateId: "sent", amount: "0.0024" });
+    const made = vi.spyOn(txMod, "selfProvisionPreapproval").mockResolvedValue({ updateId: "pre-2" });
+    const soon = relayWith(true, ["10"], { expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(), expired: false });
+    soon.state.created = false;
+    made.mockImplementationOnce(async () => {
+      soon.state.created = true;
+      return { updateId: "pre-2" };
+    });
+    await executeSwap({ amount: "0.0024", ticket: sell, wallet: WALLET, relay: soon.relay, hashBinding: {}, waitForOutput: false, sleep: async () => {} });
+    const lapsed = relayWith(true, ["10"], { expiresAt: inDays(-1), expired: true });
+    made.mockImplementationOnce(async () => {
+      lapsed.state.created = true;
+      return { updateId: "pre-2" };
+    });
+    await executeSwap({ amount: "0.0024", ticket: sell, wallet: WALLET, relay: lapsed.relay, hashBinding: {}, waitForOutput: false, sleep: async () => {} });
+    expect(made).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses before sending when the relay could not read the expiry (true with an expiry note, or no expiry)", async () => {
+    const send = vi.spyOn(withdrawMod, "withdraw");
+    const made = vi.spyOn(txMod, "selfProvisionPreapproval");
+    for (const extra of [{ expiresAt: inDays(20), expiryNote: "scan unreachable" }, {}]) {
+      const { relay } = relayWith(true, ["10"], extra);
+      await expect(
+        executeSwap({ amount: "0.0024", ticket: sell, wallet: WALLET, relay, hashBinding: {}, waitForOutput: false })
+      ).rejects.toThrow(/could not be confirmed/);
+    }
+    expect(made).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("an unknown creation outcome says the preapproval may exist, keeps the cause, and sends nothing", async () => {
+    const send = vi.spyOn(withdrawMod, "withdraw");
+    const lost = Object.assign(new Error("relay POST /v1/wallet/preapproval/self/commit -> 503 (submission_outcome_unknown)"), {
+      outcomeUnknown: true,
+    });
+    vi.spyOn(txMod, "selfProvisionPreapproval").mockRejectedValue(lost);
+    const { relay } = relayWith(false, ["10"]);
+    const err = await executeSwap({ amount: "0.0024", ticket: sell, wallet: WALLET, relay, hashBinding: {}, waitForOutput: false }).catch((e: unknown) => e as Error);
+    expect(send).not.toHaveBeenCalled();
+    expect((err as Error).message).toMatch(/may or may not have been created.*The swap input was not sent.*before retrying/);
+    expect((err as Error).cause).toBe(lost);
+    const relayMod = await import("./relay-client.js");
+    expect(relayMod.isOutcomeUnknownError(err)).toBe(true);
+  });
+
+  it("reports the fee as unknown when a balance read fails, and still swaps", async () => {
+    const send = vi.spyOn(withdrawMod, "withdraw").mockResolvedValue({ updateId: "sent", amount: "0.0024" });
+    let created = false;
+    vi.spyOn(txMod, "selfProvisionPreapproval").mockImplementation(async () => {
+      created = true;
+      return { updateId: "pre-3" };
+    });
+    const relay = {
+      preapprovalStatus: async () => (created ? { hasPreapproval: true, expiresAt: inDays(30), expired: false } : { hasPreapproval: false }),
+      balance: async () => {
+        throw new Error("relay 502");
+      },
+      holdings: async () => ({ instruments: [], complete: true }),
+    } as never;
+    const r = await executeSwap({ amount: "0.0024", ticket: sell, wallet: WALLET, relay, hashBinding: {}, waitForOutput: false, sleep: async () => {} });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(r.ccPreapproval?.updateId).toBe("pre-3");
+    expect(r.ccPreapproval?.feeCC).toBeUndefined();
+  });
+
+  it("refuses before sending when the wallet has no CC to create the preapproval", async () => {
+    const send = vi.spyOn(withdrawMod, "withdraw");
+    const made = vi.spyOn(txMod, "selfProvisionPreapproval");
+    const { relay } = relayWith(false, ["0.0000000000"]);
+    await expect(
+      executeSwap({ amount: "0.0024", ticket: sell, wallet: WALLET, relay, hashBinding: {}, waitForOutput: false })
+    ).rejects.toThrow(/has none and no CC to create one\. The swap input was not sent\. Sell on Tradecraft/);
+    expect(made).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("waits, within a bound, for the relay to show a new preapproval, then swaps anyway", async () => {
+    const send = vi.spyOn(withdrawMod, "withdraw").mockResolvedValue({ updateId: "sent", amount: "0.0024" });
+    vi.spyOn(txMod, "selfProvisionPreapproval").mockResolvedValue({ updateId: "pre-4" });
+    // Scan never catches up in this test: the poll gives up after its bound.
+    const { relay, asked } = relayWith(false, ["10"]);
+    const slept: number[] = [];
+    await executeSwap({
+      amount: "0.0024", ticket: sell, wallet: WALLET, relay, hashBinding: {}, waitForOutput: false,
+      sleep: async (ms: number) => {
+        slept.push(ms);
+      },
+    });
+    expect(slept.reduce((a, b) => a + b, 0)).toBe(45_000);
+    expect(asked.length).toBe(1 + 15);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("preapproveOutput:false skips it, as for a registry output", async () => {
+    vi.spyOn(withdrawMod, "withdraw").mockResolvedValue({ updateId: "sent", amount: "0.0024" });
+    const made = vi.spyOn(txMod, "selfProvisionPreapproval");
+    const { relay } = relayWith(false, ["10"]);
+    await executeSwap({ amount: "0.0024", ticket: sell, wallet: WALLET, relay, hashBinding: {}, waitForOutput: false, preapproveOutput: false });
+    expect(made).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("cantexCcPreapprovalPlan", () => {
+  const now = Date.parse("2026-11-29T12:00:00Z");
+  it("ok only for a live preapproval that outlasts the hour, with a readable expiry", () => {
+    expect(cantexCcPreapprovalPlan({ hasPreapproval: true, expiresAt: "2026-12-29T12:00:00Z", expired: false }, now)).toBe("ok");
+    expect(cantexCcPreapprovalPlan({ hasPreapproval: true, expiresAt: "2026-11-29T12:30:00Z", expired: false }, now)).toBe("create");
+    expect(cantexCcPreapprovalPlan({ hasPreapproval: true, expiresAt: "2026-11-28T12:00:00Z", expired: true }, now)).toBe("create");
+    expect(cantexCcPreapprovalPlan({ hasPreapproval: false }, now)).toBe("create");
+  });
+  it("unknown when the relay could not tell", () => {
+    expect(cantexCcPreapprovalPlan({ hasPreapproval: null }, now)).toBe("unknown");
+    expect(cantexCcPreapprovalPlan({ hasPreapproval: true }, now)).toBe("unknown");
+    expect(cantexCcPreapprovalPlan({ hasPreapproval: true, expiresAt: "garbage" }, now)).toBe("unknown");
+    expect(cantexCcPreapprovalPlan({ hasPreapproval: true, expiresAt: "2026-12-29T12:00:00Z", expiryNote: "scan down" }, now)).toBe("unknown");
   });
 });

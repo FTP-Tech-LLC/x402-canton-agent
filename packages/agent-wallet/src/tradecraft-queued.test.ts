@@ -260,7 +260,7 @@ describe("tcWithdraw", () => {
     expect(await tcWithdraw(ctxWith(relay), POOL, "CC")).toBe("u-1");
     const call = relay.submitPrepare.mock.calls[0] as unknown as [{ commands: Array<{ CreateCommand: { templateId: string } }> }];
     expect(call[0].commands[0]!.CreateCommand.templateId).toBe(
-      "cc7b9c858ede67e7fbde2b7e557da1e63dfccee56bdd7ce63734ee2d3e9a7dfe:TC.V4.Settle.WithdrawalRequest:SettlementWithdrawalRequest"
+      "734126bf069cd4632ee25264ad7e42307a2cd60d9d210ef4e418262fd7479371:TC.V4.Settle.WithdrawalRequest:SettlementWithdrawalRequest"
     );
   });
 

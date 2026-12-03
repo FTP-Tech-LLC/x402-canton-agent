@@ -1,0 +1,24 @@
+// Bootstrap for core.conf: synchronizer "local" on -Dlocalnet.pv (36|37), connect the local participants.
+import com.digitalasset.canton.version.ProtocolVersion
+import com.digitalasset.canton.config.RequireTypes.PositiveInt
+
+val outDir = Option(System.getProperty("localnet.out")).getOrElse(".")
+val pv = Option(System.getProperty("localnet.pv")).map(ProtocolVersion.tryCreate).getOrElse(ProtocolVersion.forSynchronizer)
+nodes.local.start()
+val psid = bootstrap.synchronizer(
+  "local",
+  sequencers = Seq(sequencer1),
+  mediators = Seq(mediator1),
+  synchronizerOwners = Seq(sequencer1),
+  synchronizerThreshold = PositiveInt.one,
+  staticSynchronizerParameters = StaticSynchronizerParameters.defaults(pv),
+)
+participants.local.foreach(_.synchronizers.connect_local(sequencer1, alias = "local"))
+participants.local.foreach(p => utils.retry_until_true(p.synchronizers.active("local")))
+val ps = participants.local.toSeq
+if (ps.size >= 2) ps.head.health.ping(ps(1))
+val uids = participants.local.map(p => s""""${p.name}": "${p.id.uid.toProtoPrimitive}"""").mkString("{", ", ", "}")
+better.files.File(s"$outDir/participants.json").write(uids)
+better.files.File(s"$outDir/synchronizer_id").write(psid.logical.toProtoPrimitive)
+better.files.File(s"$outDir/physical_synchronizer_id").write(psid.toProtoPrimitive)
+println("LOCALNET READY")
