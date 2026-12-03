@@ -1,0 +1,44 @@
+{
+  "name": "@ftptech/canton-party-replication",
+  "version": "1.1.0",
+  "description": "Operator tools for moving a Canton external party to a new node (offline party replication, Canton >= 3.7). The owner signs each step elsewhere; these tools never see a key.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "canton-party-replication": "offpr.mjs",
+    "canton-vetting-diff": "vetting-diff.mjs",
+    "canton-upload-dars": "upload-dars.mjs",
+    "canton-watch-connection": "watch-connection.mjs"
+  },
+  "files": [
+    "offpr.mjs",
+    "vetting-diff.mjs",
+    "upload-dars.mjs",
+    "watch-connection.mjs",
+    "lib/",
+    "proto/",
+    "proto-raw/",
+    "RUNBOOK.md",
+    "README.md",
+    "npm-shrinkwrap.json"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/FTP-Tech-LLC/x402-canton-agent.git",
+    "directory": "scripts/party-replication/operator-kit"
+  },
+  "homepage": "https://github.com/FTP-Tech-LLC/x402-canton-agent/tree/main/scripts/party-replication/operator-kit",
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "1.14.7",
+    "@grpc/proto-loader": "0.8.1"
+  }
+}

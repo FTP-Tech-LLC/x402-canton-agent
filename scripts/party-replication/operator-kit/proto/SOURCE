@@ -1,0 +1,3 @@
+Canton v3.7.1 (community/*/src/main/protobuf): the admin services this kit calls (topology read/write,
+party management, synchronizer connectivity, package service) with their imports, plus scalapb/scalapb.proto.
+google/protobuf/* come with @grpc/proto-loader. Vendored by scripts/party-replication/vendor-protos.mjs.
