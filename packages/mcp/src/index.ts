@@ -1,6 +1,7 @@
 export { createServer, buildFundingText } from "./server.js";
 export {
   registerWalletTools,
+  withdrawCC,
   FEEDBACK_KINDS,
   FEEDBACK_MAX_CHARS,
   FEEDBACK_PER_DAY,

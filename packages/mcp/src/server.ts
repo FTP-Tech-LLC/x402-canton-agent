@@ -104,6 +104,7 @@ export function createServer(config: McpConfig): McpServer {
   registerWalletTools(server, {
     tradecraftQueued: true,
     network,
+    relayUrl,
     // Lazily create-or-load the wallet; the key is generated + persisted in
     // config.home and never returned by any tool.
     getWallet: async (): Promise<AgentWallet> => {

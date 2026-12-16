@@ -1,5 +1,15 @@
 # @ftptech/x402-canton-client
 
+## 1.4.1
+
+### Patch Changes
+
+- Package links point at the public FTP-Tech-LLC repositories, and the LICENSE file is the canonical Apache-2.0 text.
+- Updated dependencies
+- Updated dependencies [a3d09b5]
+  - @ftptech/x402-canton-core@1.10.0
+  - @ftptech/x402-canton-ledger@0.6.7
+
 ## 1.4.0
 
 ### Minor Changes

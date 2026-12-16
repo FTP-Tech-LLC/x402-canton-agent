@@ -13,9 +13,11 @@ import {
   executeSwap,
   assertTradecraftPoolInstruments,
   cantexCcPreapprovalPlan,
+  tradecraftPoolCcStatus,
   CANTEX_CONNECT_PARTY,
   type SwapTicket,
 } from "./swap.js";
+import { RelayHttpError } from "./relay-client.js";
 import * as withdrawMod from "./withdraw.js";
 import * as txMod from "./tx.js";
 
@@ -1482,5 +1484,124 @@ describe("cantexCcPreapprovalPlan", () => {
     expect(cantexCcPreapprovalPlan({ hasPreapproval: true }, now)).toBe("unknown");
     expect(cantexCcPreapprovalPlan({ hasPreapproval: true, expiresAt: "garbage" }, now)).toBe("unknown");
     expect(cantexCcPreapprovalPlan({ hasPreapproval: true, expiresAt: "2026-12-29T12:00:00Z", expiryNote: "scan down" }, now)).toBe("unknown");
+  });
+});
+
+describe("a CC input goes to a Tradecraft pool without a CC preapproval only when the caller allows it", () => {
+  const WALLET = { party: "agent::1220a", privateKeyPkcs8Pem: "x", publicKeyFingerprint: "f", network: "canton:mainnet", relayUrl: "http://r" } as never;
+  const USDCX = { admin: "usdcx-admin::1220", id: "USDCx" };
+  const POOL = derivePoolParty("CC", "USDCx", AMM);
+  const buy: SwapTicket = { venue: "tradecraft", poolParty: POOL, minOutput: "0.5", quote: "0.59", inInstrument: null, outInstrument: USDCX };
+  /** The pool answers `pool`; the wallet's own output preapproval is live. */
+  const relayWith = (pool: () => Promise<unknown>) => {
+    const asked: Array<[string, string]> = [];
+    return {
+      asked,
+      relay: {
+        preapprovalStatus: async (party: string, admin: string) => {
+          asked.push([party, admin]);
+          return party === POOL ? pool() : { hasPreapproval: true };
+        },
+        holdings: async () => ({ instruments: [], complete: true }),
+        balance: async () => ({ cc: "10" }),
+      } as never,
+    };
+  };
+  const direct = async () => ({ transferKind: "direct", hasPreapproval: true });
+  const offer = async () => ({ transferKind: "offer", hasPreapproval: false });
+  const withoutDso = async <T>(run: () => Promise<T>): Promise<T> => {
+    const prev = process.env.CANTON_AGENT_DSO_PARTY;
+    delete process.env.CANTON_AGENT_DSO_PARTY;
+    try {
+      return await run();
+    } finally {
+      if (prev !== undefined) process.env.CANTON_AGENT_DSO_PARTY = prev;
+    }
+  };
+  afterEach(() => vi.restoreAllMocks());
+
+  it("tradecraftPoolCcStatus reads a pool once, and a failed read is unknown, never a throw", async () => {
+    const d = relayWith(direct);
+    const read = tradecraftPoolCcStatus(d.relay, WALLET);
+    expect(await read(POOL)).toEqual({ kind: "direct" });
+    expect(await read(POOL)).toEqual({ kind: "direct" });
+    expect(d.asked).toEqual([[POOL, DSO]]);
+    expect(await tradecraftPoolCcStatus(relayWith(offer).relay, WALLET)(POOL)).toEqual({ kind: "offer" });
+    const cases: Array<[() => Promise<unknown>, string]> = [
+      [async () => ({ transferKind: "unknown", hasPreapproval: null }), "the relay could not tell"],
+      [async () => { throw new RelayHttpError("relay GET /v1/merchants/x -> 429", 429, undefined); }, "the relay answered HTTP 429"],
+      [async () => { throw new TypeError("fetch failed"); }, "no answer from the relay"],
+    ];
+    for (const [pool, why] of cases) {
+      expect(await tradecraftPoolCcStatus(relayWith(pool).relay, WALLET)(POOL)).toEqual({ kind: "unknown", why });
+    }
+    const none = relayWith(direct);
+    const w = { ...(WALLET as object), network: "canton:devnet" } as never;
+    expect(await withoutDso(() => tradecraftPoolCcStatus(none.relay, w)(POOL))).toEqual({ kind: "unknown", why: "no trusted DSO party for canton:devnet" });
+    expect(none.asked).toEqual([]);
+  });
+
+  it("direct: the swap goes ahead, and with the routing's reader the pool is read once", async () => {
+    const send = vi.spyOn(withdrawMod, "withdraw").mockResolvedValue({ updateId: "sent", amount: "5", landed: null });
+    const { relay, asked } = relayWith(direct);
+    const read = tradecraftPoolCcStatus(relay, WALLET);
+    await read(POOL);
+    const r = await executeSwap({ amount: "5", ticket: buy, wallet: WALLET, relay, hashBinding: {}, waitForOutput: false, poolCcStatus: read });
+    expect(r.sentUpdateId).toBe("sent");
+    expect(asked.filter(([p]) => p === POOL)).toEqual([[POOL, DSO]]);
+    expect(send.mock.calls[0]![0]).toMatchObject({ to: POOL, checkLanded: false });
+  });
+
+  it("without allowPoolOffer a pool without a CC preapproval is refused before anything moves, naming the opt-in", async () => {
+    const send = vi.spyOn(withdrawMod, "withdraw");
+    const made = vi.spyOn(txMod, "selfProvisionRegistryPreapproval");
+    const claim = vi.spyOn(txMod, "claimAll");
+    const { relay } = relayWith(offer);
+    await expect(executeSwap({ amount: "5", ticket: buy, wallet: WALLET, relay, hashBinding: {} })).rejects.toThrow(
+      "swap: the Tradecraft pool tc-swp_CC-USDCx has no CC preapproval. Without one the CC reaches the pool as a slow offer that " +
+        "can take minutes or come back. The CC was not sent. To send it anyway, name the tradecraft venue (the ticket's allowPoolOffer)"
+    );
+    expect(send).not.toHaveBeenCalled();
+    expect(made).not.toHaveBeenCalled();
+    expect(claim).not.toHaveBeenCalled();
+  });
+
+  it("without allowPoolOffer an unreadable status is refused (fail closed), a network with no trusted DSO too", async () => {
+    const send = vi.spyOn(withdrawMod, "withdraw");
+    const unreadable = relayWith(async () => {
+      throw new RelayHttpError("relay GET /v1/merchants/x -> 503", 503, undefined);
+    });
+    await expect(executeSwap({ amount: "5", ticket: buy, wallet: WALLET, relay: unreadable.relay, hashBinding: {} })).rejects.toThrow(
+      /^swap: the CC preapproval of the Tradecraft pool tc-swp_CC-USDCx could not be checked \(the relay answered HTTP 503\)\. .*The CC was not sent/
+    );
+    const w = { ...(WALLET as object), network: "canton:devnet" } as never;
+    const none = relayWith(direct);
+    await expect(withoutDso(() => executeSwap({ amount: "5", ticket: buy, wallet: w, relay: none.relay, hashBinding: {} }))).rejects.toThrow(
+      /could not be checked \(no trusted DSO party for canton:devnet\)/
+    );
+    expect(none.asked).toEqual([]);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("a ticket with allowPoolOffer (a named tradecraft venue) goes ahead as before, and the pool is not read", async () => {
+    const send = vi.spyOn(withdrawMod, "withdraw").mockResolvedValue({ updateId: "sent", amount: "5", landed: null });
+    const { relay, asked } = relayWith(offer);
+    const r = await executeSwap({ amount: "5", ticket: { ...buy, allowPoolOffer: true }, wallet: WALLET, relay, hashBinding: {}, waitForOutput: false });
+    expect(r.sentUpdateId).toBe("sent");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(asked.map(([p]) => p)).not.toContain(POOL);
+  });
+
+  it("the swap endpoint cannot set allowPoolOffer", () => {
+    const t = parseEndpointTicket({ ...buy, allowPoolOffer: true });
+    expect(t).not.toHaveProperty("allowPoolOffer");
+  });
+
+  it("a Cantex buy does not read any pool", async () => {
+    vi.spyOn(withdrawMod, "withdraw").mockResolvedValue({ updateId: "sent", amount: "60", landed: null });
+    const { relay, asked } = relayWith(offer);
+    const cantexBuy: SwapTicket = { ...buy, venue: "cantex", poolParty: CANTEX, memoKey: "splice.lfdecentralizedtrust.org/reason", memoValue: "USDCx" };
+    await executeSwap({ amount: "60", ticket: cantexBuy, wallet: WALLET, relay, hashBinding: {}, waitForOutput: false });
+    expect(asked.map(([p]) => p)).toEqual(["agent::1220a"]);
   });
 });

@@ -20,6 +20,7 @@ import {
   tradecraftMinInput,
   DEFAULT_SWAP_VENUE,
   DEFAULT_TRADECRAFT_API,
+  type PoolCcStatus,
   type SwapIntent,
   type SwapTicket,
   type SwapVenue,
@@ -262,6 +263,13 @@ const quoteLine = (venue: SwapVenue, q: string, out: string): string => {
  *  is never passed on. */
 export function venueReason(e: unknown): string {
   const m = e instanceof Error ? e.message : String(e);
+  const cantexMin = /50 CC or more for Cantex/.test(m) ? "; Cantex takes 50 CC or more" : "";
+  if (/take CC only as a slow offer/.test(m)) {
+    return `the Tradecraft pool takes CC only as a slow offer, which swap sends only with venue "tradecraft"${cantexMin}`;
+  }
+  if (/CC preapproval of the Tradecraft pool .* could not be checked/.test(m)) {
+    return `the Tradecraft pool's CC preapproval could not be read; try again in a minute${cantexMin}`;
+  }
   if (/abort|no answer within|timed? ?out/i.test(m)) return "no answer in time";
   if (/no Tradecraft pool for the pair/i.test(m)) return "no pool for this pair";
   if (/cannot resolve the DSO party/i.test(m)) return "no DSO party is pinned for this network";
@@ -310,6 +318,9 @@ export async function quoteSwap(opts: {
   intent: SwapIntent;
   amount: string;
   dsoParty: string | undefined;
+  /** Reads a Tradecraft pool's CC preapproval (tradecraftPoolCcStatus), as
+   *  swap does. Without one a CC input's pool counts as unreadable. */
+  poolCcStatus?: (poolParty: string) => Promise<PoolCcStatus>;
   refusal?: (picked: SwapTicket) => Promise<string | undefined>;
   signal?: AbortSignal;
   deadlineMs?: number;
@@ -338,6 +349,7 @@ export async function quoteSwap(opts: {
     direct: true,
     dsoParty: opts.dsoParty,
     ...(opts.env ? { env: opts.env } : {}),
+    ...(opts.poolCcStatus ? { poolCcStatus: opts.poolCcStatus } : {}),
     deps: {
       buildCantexTicket: once("cantex", timed.buildCantexTicket),
       buildLocalTicket: once("tradecraft", timed.buildLocalTicket),
@@ -349,11 +361,22 @@ export async function quoteSwap(opts: {
     resolveSwapTicket({ ...route, venue: "auto" }),
   ]);
   const lines = [`Free quotes for ${amount} ${intent.inCanon} -> ${intent.outCanon}. Nothing moved; prices move.`];
+  // A CC input reaches a pool without a CC preapproval as a slow offer; the
+  // reader answers from what the routes already read.
+  const slowPoolNote = async (pool: string): Promise<string> => {
+    if (intent.inInstrument !== null) return "";
+    const s: PoolCcStatus = opts.poolCcStatus ? await opts.poolCcStatus(pool) : { kind: "unknown", why: "no pool reader was given" };
+    if (s.kind === "direct") return "";
+    return s.kind === "offer"
+      ? "; its pool has no CC preapproval, so CC waits there as an offer for up to about 10 minutes, or comes back"
+      : `; its pool's CC preapproval could not be read (${s.why})`;
+  };
   for (const venue of ["cantex", "tradecraft"] as const) {
     const p = answers.get(venue);
     if (!p) continue;
     try {
-      lines.push(quoteLine(venue, (await p).quote, intent.outCanon));
+      const t = await p;
+      lines.push(quoteLine(venue, t.quote, intent.outCanon) + (venue === "tradecraft" ? await slowPoolNote(t.poolParty) : ""));
     } catch (e) {
       lines.push(`- ${venue}: no quote (${venueReason(e)})`);
     }

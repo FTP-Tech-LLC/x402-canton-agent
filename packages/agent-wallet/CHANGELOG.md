@@ -1,5 +1,22 @@
 # @ftptech/canton-agent-wallet
 
+## 2.14.0
+
+### Minor Changes
+
+- Swaps: a CC leg no longer goes to a Tradecraft pool that has no CC preapproval unless you name the venue.
+  With `--venue auto` or no venue the swap goes to Cantex when Cantex can serve it, otherwise it is refused
+  before any ticket is bought or anything is sent. `--venue tradecraft` still goes, with a warning that the
+  swap can take up to about 10 minutes or come back unswapped.
+- Tradecraft queued mode trusts canton-swap-amm-vault 1.3.25, and choices on an older batcher or order run in
+  the venue's trusted package, so a batcher created under an older release keeps working after the venue
+  stops vetting that release.
+- `acceptTransferInstruction` and `InstructionNotPendingError`, used by the hosted MCP's pay-by-handle flow.
+- Library callers: `executeSwap` refuses to send CC to a Tradecraft pool without a CC preapproval unless the
+  ticket carries `allowPoolOffer`, which `resolveSwapTicket` sets only for an explicitly named tradecraft venue.
+- Uses `@ftptech/x402-canton-core` 1.10.0: `extractTransfer` returns a bigint `executeBeforeUs`, so
+  `JSON.stringify` of its whole result throws.
+
 ## 2.13.0
 
 ### Minor Changes

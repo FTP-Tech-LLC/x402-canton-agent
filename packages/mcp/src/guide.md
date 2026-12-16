@@ -24,12 +24,11 @@ This wallet pays for HTTP APIs that answer `402 Payment Required` (the x402 prot
 
 - `get_address` returns the wallet's Canton party id; `request_funding` writes a message the user can act on.
 - Incoming CC counts only after `claim` accepts it. Call `claim` when the user says they sent CC.
-- A new wallet gets a small starter grant of CC, accepted automatically within about a minute.
 
 ## Swapping
 
 - `swap_quote` lists the Tradecraft pools with their reserves and prices, and quotes a swap on each venue. It is free and moves nothing; use it for price questions too.
-- Before a swap, call `swap_quote` with the same `in`, `out` and `amount`. Then call `swap` once, naming the venue it says quotes more.
+- Before a swap, call `swap_quote` with the same `in`, `out` and `amount`. Then call `swap` once, with the venue it recommends. A Tradecraft pool that `swap_quote` says has no CC preapproval takes CC only as a slow offer, up to about 10 minutes, or the CC comes back: name `tradecraft` for it only if the user accepts that.
 - `swap` exchanges CC and tokens such as USDCx on Cantex or Tradecraft only: a quote bought from another API cannot be executed by `swap`. Call it once per swap, and check `get_balance` before trying again.
 - If tokens seem to be missing after a swap, call `claim`, then `get_balance`.
 - On the local wallet only (`npx @ftptech/canton-x402-mcp`): `tradecraft_queued_setup`, `tradecraft_queued_orders`, `tradecraft_queued_status`, `tradecraft_queued_fills`, `tradecraft_queued_cancel` and `tradecraft_queued_withdraw` trade on the Tradecraft AMM through committed allocations instead of a swap: set up a pool once (funding the allocation you sell), queue orders in batches, watch them fill with `tradecraft_queued_fills` (a fill shows at once; its amount arrives with the settlement), then release the allocations back to the wallet. Funds in an allocation stay yours but only the venue can settle or release them.

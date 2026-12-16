@@ -8,7 +8,7 @@ import {
   DEFAULT_TRADECRAFT_AMM_CID,
   type SwapNote,
 } from "./swap-route.js";
-import { CANTEX_CONNECT_PARTY, CANTEX_MEMO_KEY, type SwapTicket } from "./swap.js";
+import { CANTEX_CONNECT_PARTY, CANTEX_MEMO_KEY, tradecraftPoolCcStatus, type SwapTicket } from "./swap.js";
 import { KNOWN_INSTRUMENTS } from "./registry-parties.js";
 
 const USDCX = KNOWN_INSTRUMENTS["USDCx"]!;
@@ -99,6 +99,8 @@ describe("resolveSwapTicket — venue routing", () => {
     slippagePct: 1,
     dsoParty: DSO,
     env: {} as NodeJS.ProcessEnv,
+    // Every pool takes CC in one step here; the pool reader has its own block.
+    poolCcStatus: async () => ({ kind: "direct" as const }),
   };
 
   it("default (cantex, not explicit): a CC input under the 50 CC minimum routes to Tradecraft with a warning, paying no fee", async () => {
@@ -430,6 +432,178 @@ describe("resolveSwapTicket — venue routing", () => {
       swapUrl: "https://swap.test",
       trustedAmmCid: "1220custom",
     });
+  });
+});
+
+describe("resolveSwapTicket: a CC input and a Tradecraft pool without a CC preapproval", () => {
+  const base = { intent: ccToUsdcx, amount: "60", slippagePct: 1, dsoParty: DSO, env: {} as NodeJS.ProcessEnv };
+  const POOL = `tc-swp_CC-USDCx::${DEFAULT_TRADECRAFT_AMM_CID}`;
+  /** The real pool reader over a fake relay that gives every pool `answer`. */
+  const reader = (answer: () => Promise<unknown>) => {
+    const asked: string[] = [];
+    const relay = {
+      preapprovalStatus: async (party: string) => {
+        asked.push(party);
+        return answer();
+      },
+    } as never;
+    return { asked, read: tradecraftPoolCcStatus(relay, { network: "canton:mainnet" }) };
+  };
+  const direct = async () => ({ transferKind: "direct", hasPreapproval: true });
+  const offer = async () => ({ transferKind: "offer", hasPreapproval: false });
+  const unknown = async () => ({ transferKind: "unknown", hasPreapproval: null });
+  const SLOW =
+    /^swap: Tradecraft pools currently take CC only as a slow offer that can take minutes or come back \(the Tradecraft pool tc-swp_CC-USDCx has no CC preapproval\)\. Nothing was paid or sent\. To accept that, name the tradecraft venue \(CLI --venue tradecraft, MCP venue "tradecraft"\)/;
+  const WARN = "the Tradecraft pool tc-swp_CC-USDCx has no CC preapproval, so the swap can take up to about 10 minutes, or the input comes back unswapped";
+
+  it("direct: no warning; a named tradecraft venue reads the pool before its ticket too, and passes allowPoolOffer on", async () => {
+    for (const isDirect of [true, false]) {
+      const h = harness({ endpoint: async () => tradecraftTicket("59") });
+      const p = reader(direct);
+      const r = await resolveSwapTicket({ ...base, venue: "tradecraft", venueExplicit: true, direct: isDirect, deps: h.deps, payingFetch: h.payingFetch, onNote: h.onNote, poolCcStatus: p.read });
+      expect(r.ticket.venue).toBe("tradecraft");
+      expect(r.ticket.allowPoolOffer).toBe(true);
+      expect(h.notes.filter((n) => n.level === "warn")).toEqual([]);
+      expect(p.asked).toEqual([POOL]);
+    }
+    const h = harness({ cantex: async () => cantexTicket("60"), local: async () => tradecraftTicket("61.5") });
+    const r = await resolveSwapTicket({ ...base, venue: "auto", venueExplicit: true, direct: true, deps: h.deps, poolCcStatus: reader(direct).read });
+    expect(r.ticket.venue).toBe("tradecraft");
+    expect(r.ticket.allowPoolOffer).toBeUndefined();
+  });
+
+  it("auto leaves Tradecraft out for Cantex, though Tradecraft quoted more, and says why", async () => {
+    const h = harness({ cantex: async () => cantexTicket("60"), local: async () => tradecraftTicket("61.5") });
+    const r = await resolveSwapTicket({ ...base, venue: "auto", venueExplicit: true, direct: false, deps: h.deps, payingFetch: h.payingFetch, onNote: h.onNote, poolCcStatus: reader(offer).read });
+    expect(r.ticket.venue).toBe("cantex");
+    expect(r.ticket.allowPoolOffer).toBeUndefined();
+    expect(h.payingFetch).not.toHaveBeenCalled();
+    expect(h.notes).toEqual([
+      { level: "info", text: "auto: cantex ~60 -> chose cantex (tradecraft left out: the Tradecraft pool tc-swp_CC-USDCx has no CC preapproval)" },
+    ]);
+  });
+
+  it("auto below Cantex's minimum refuses before anything is paid or sent, naming the opt-in and the 50 CC route", async () => {
+    const h = harness({});
+    await expect(
+      resolveSwapTicket({ ...base, amount: "10", venue: "auto", venueExplicit: true, direct: false, deps: h.deps, payingFetch: h.payingFetch, poolCcStatus: reader(offer).read })
+    ).rejects.toThrow(new RegExp(`${SLOW.source}\\. Or swap 50 CC or more for Cantex$`));
+    expect(h.deps.buildCantexTicket).not.toHaveBeenCalled();
+    expect(h.payingFetch).not.toHaveBeenCalled();
+  });
+
+  it("auto with Cantex failing refuses too, and says Cantex could not quote", async () => {
+    const h = harness({
+      cantex: async () => {
+        throw new Error("swap: Cantex Connect could not quote after 4 attempts");
+      },
+    });
+    await expect(
+      resolveSwapTicket({ ...base, venue: "auto", venueExplicit: true, direct: true, deps: h.deps, poolCcStatus: reader(offer).read })
+    ).rejects.toThrow(/has no CC preapproval\), and Cantex could not quote it \(Cantex Connect could not quote after 4 attempts\)\. Nothing was paid or sent\. .*\. Or try Cantex again shortly$/);
+  });
+
+  it("no venue named: a CC input below Cantex's minimum is refused at Tradecraft, direct or before the ticket fee", async () => {
+    for (const isDirect of [true, false]) {
+      const h = harness({});
+      await expect(
+        resolveSwapTicket({ ...base, amount: "10", venue: "cantex", venueExplicit: false, direct: isDirect, deps: h.deps, payingFetch: h.payingFetch, onNote: h.onNote, poolCcStatus: reader(offer).read })
+      ).rejects.toThrow(SLOW);
+      expect(h.notes[0]?.text).toBe("Cantex Connect minimum is 50 CC (got 10 CC); routing to Tradecraft");
+      expect(h.payingFetch).not.toHaveBeenCalled();
+    }
+  });
+
+  it("a named tradecraft venue goes ahead with a warning, direct or with a ticket", async () => {
+    for (const isDirect of [true, false]) {
+      const h = harness({ endpoint: async () => tradecraftTicket("59") });
+      const r = await resolveSwapTicket({ ...base, amount: "10", venue: "tradecraft", venueExplicit: true, direct: isDirect, deps: h.deps, payingFetch: h.payingFetch, onNote: h.onNote, poolCcStatus: reader(offer).read });
+      expect(r.ticket.venue).toBe("tradecraft");
+      expect(r.ticket.allowPoolOffer).toBe(true);
+      expect(r.notes).toContainEqual({ level: "warn", text: WARN });
+      expect(h.notes).toContainEqual({ level: "warn", text: WARN });
+      expect(h.payingFetch).toHaveBeenCalledTimes(isDirect ? 0 : 1);
+    }
+  });
+
+  it("an unreadable status: auto takes Cantex, or refuses below its minimum; a named tradecraft venue goes ahead with a warning", async () => {
+    const r = await resolveSwapTicket({ ...base, venue: "auto", venueExplicit: true, direct: true, deps: harness({}).deps, poolCcStatus: reader(unknown).read });
+    expect(r.ticket.venue).toBe("cantex");
+    // Not called slow: it could not be read. Retry first; tradecraft is the opt-in.
+    const refused = await resolveSwapTicket({ ...base, amount: "10", venue: "auto", venueExplicit: true, direct: true, deps: harness({}).deps, poolCcStatus: reader(unknown).read }).catch((e: Error) => e);
+    expect((refused as Error).message).toBe(
+      "swap: the CC preapproval of the Tradecraft pool tc-swp_CC-USDCx could not be checked (the relay could not tell). Nothing was paid or sent. " +
+        'Try again in a minute. To send anyway, name the tradecraft venue (CLI --venue tradecraft, MCP venue "tradecraft"): without a CC preapproval ' +
+        "the swap can take up to about 10 minutes or come back. Or swap 50 CC or more for Cantex"
+    );
+    const h = harness({});
+    const named = await resolveSwapTicket({ ...base, venue: "tradecraft", venueExplicit: true, direct: true, deps: h.deps, onNote: h.onNote, poolCcStatus: reader(unknown).read });
+    expect(named.ticket.allowPoolOffer).toBe(true);
+    expect(h.notes).toContainEqual({
+      level: "warn",
+      text: "the CC preapproval of the Tradecraft pool tc-swp_CC-USDCx could not be checked (the relay could not tell); without one the swap can take up to about 10 minutes, or the input comes back unswapped",
+    });
+  });
+
+  it("before a ticket the pool party comes from the canonical order: CBTC/CC is token-first", async () => {
+    const h = harness({ endpoint: async () => tradecraftTicket("59") });
+    const p = reader(direct);
+    await resolveSwapTicket({ ...base, intent: resolveSwapIntent("CC", "CBTC"), venue: "tradecraft", venueExplicit: true, direct: false, deps: h.deps, payingFetch: h.payingFetch, poolCcStatus: p.read });
+    expect(p.asked).toEqual([`tc-swp_CBTC-CC::${DEFAULT_TRADECRAFT_AMM_CID}`]);
+  });
+
+  it("before a ticket, a pair whose pool party the wallet does not know cannot be read: a named venue is warned", async () => {
+    const h = harness({ endpoint: async () => tradecraftTicket("59") });
+    const read = vi.fn(async () => ({ kind: "direct" as const }));
+    await resolveSwapTicket({ ...base, intent: resolveSwapIntent("CC", "BETH"), venue: "tradecraft", venueExplicit: true, direct: false, deps: h.deps, payingFetch: h.payingFetch, onNote: h.onNote, poolCcStatus: read });
+    expect(read).not.toHaveBeenCalled();
+    expect(h.notes).toContainEqual({
+      level: "warn",
+      text: "the CC preapproval of the Tradecraft pool CC/BETH could not be checked (this wallet does not know its party); without one the swap can take up to about 10 minutes, or the input comes back unswapped",
+    });
+  });
+
+  it("no venue named, 50 CC or more: a Cantex ticket that failed after its fee is not called nothing paid", async () => {
+    const h = harness({
+      endpoint: async () => {
+        throw new Error('swap: endpoint returned an unexpected Cantex memo key "x" — refusing');
+      },
+    });
+    const e = await resolveSwapTicket({ ...base, venue: "cantex", venueExplicit: false, direct: false, deps: h.deps, payingFetch: h.payingFetch, poolCcStatus: reader(offer).read }).catch((x: Error) => x);
+    expect((e as Error).message).toMatch(
+      /\(the Tradecraft pool tc-swp_CC-USDCx has no CC preapproval\)\. The swap input was not sent, but the Cantex ticket fee may already be paid\. To accept that/
+    );
+    expect((e as Error).message).not.toContain("Nothing was paid");
+    // The Cantex ticket only: none is bought for Tradecraft.
+    expect(h.payingFetch).toHaveBeenCalledTimes(1);
+    expect(h.deps.fetchTicketFromEndpoint).toHaveBeenCalledTimes(1);
+  });
+
+  it("without a pool reader a CC input's pool counts as unreadable: no fee for a refused route, the opt-in on a named one's ticket", async () => {
+    const h = harness({ endpoint: async () => tradecraftTicket("59") });
+    await expect(
+      resolveSwapTicket({ ...base, amount: "10", venue: "cantex", venueExplicit: false, direct: false, deps: h.deps, payingFetch: h.payingFetch })
+    ).rejects.toThrow(/could not be checked \(no pool reader was given\)\. Nothing was paid or sent\. Try again in a minute/);
+    expect(h.payingFetch).not.toHaveBeenCalled();
+    const auto = await resolveSwapTicket({ ...base, venue: "auto", venueExplicit: true, direct: true, deps: harness({}).deps });
+    expect(auto.ticket.venue).toBe("cantex");
+    const h2 = harness({ endpoint: async () => tradecraftTicket("59") });
+    const named = await resolveSwapTicket({ ...base, amount: "10", venue: "tradecraft", venueExplicit: true, direct: false, deps: h2.deps, payingFetch: h2.payingFetch, onNote: h2.onNote });
+    expect(named.ticket.allowPoolOffer).toBe(true);
+    expect(h2.notes).toContainEqual({
+      level: "warn",
+      text: "the CC preapproval of the Tradecraft pool tc-swp_CC-USDCx could not be checked (no pool reader was given); without one the swap can take up to about 10 minutes, or the input comes back unswapped",
+    });
+  });
+
+  it("a token input does not read the pool, and passes no allowPoolOffer", async () => {
+    const read = vi.fn(async () => ({ kind: "offer" as const }));
+    for (const isDirect of [true, false]) {
+      const h = harness({ endpoint: async () => tradecraftTicket("59") });
+      const r = await resolveSwapTicket({ ...base, intent: resolveSwapIntent("USDCx", "CC"), amount: "5", venue: "tradecraft", venueExplicit: true, direct: isDirect, deps: h.deps, payingFetch: h.payingFetch, poolCcStatus: read });
+      expect(r.ticket.allowPoolOffer).toBeUndefined();
+    }
+    expect(read).not.toHaveBeenCalled();
   });
 });
 

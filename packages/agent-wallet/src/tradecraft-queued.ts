@@ -642,7 +642,7 @@ export async function tcOrders(
     [
       {
         ExerciseCommand: {
-          templateId: batcher.templateId,
+          templateId: venueTemplateId(pool, resolveTradecraftPackageIds(ctxParts(ctx).env), batcher.templateId),
           contractId: batcher.contractId,
           choice: "SwapOrderBatcher_CreateOrdersV2",
           choiceArgument: {
@@ -694,7 +694,7 @@ export async function tcCancel(
         [
           {
             ExerciseCommand: {
-              templateId: o.templateId,
+              templateId: venueTemplateId(pool, resolveTradecraftPackageIds(ctxParts(ctx).env), o.templateId),
               contractId: o.contractId,
               choice: "SwapOrder_WithdrawV3",
               choiceArgument: { tradingBalanceCids: [], settlementHelpers: null },
@@ -725,6 +725,14 @@ export async function tcCancel(
 export function withdrawalPackageId(pool: Pick<TcPool, "ammRules">, trusted: readonly string[]): string {
   const live = pool.ammRules.templateId.split(":")[0] ?? "";
   return trusted.includes(live) ? live : trusted[0]!;
+}
+
+/** A choice on one of the agent's Tradecraft contracts runs in the package
+ *  withdrawalPackageId picks: an upgrade of the one the contract was created in,
+ *  so an old batcher or order stays usable after the venue stops vetting its
+ *  creation package. */
+export function venueTemplateId(pool: Pick<TcPool, "ammRules">, trusted: readonly string[], contractTemplateId: string): string {
+  return `${withdrawalPackageId(pool, trusted)}:${contractTemplateId.split(":").slice(1).join(":")}`;
 }
 
 /** Ask the venue to release the agent's `symbol` allocation on `pool` to the

@@ -54,8 +54,9 @@ export function createFilePolicyLedgerStore(home: string): PolicyLedgerStore {
 
 /** One line of the owner-visible history of money moves. */
 export interface OperationRecord {
-  /** Money moves; "export" is the owner taking the key out (account page). */
-  kind: "pay" | "withdraw" | "swap" | "claim" | "export";
+  /** Money moves; "export" is the owner taking the key out (account page);
+   *  "send" is a send of the hosted server's send engine. */
+  kind: "pay" | "withdraw" | "swap" | "claim" | "export" | "send";
   /** CC that left the wallet (pay, withdraw, a CC swap input), when known. */
   amountCC?: number | undefined;
   /** What a payment was made in when it was not Canton Coin, e.g. "USDCx";

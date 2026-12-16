@@ -62,6 +62,9 @@ export interface WithdrawOpts {
    *  only set by `swap` for a registry input. Default false — a plain withdraw to
    *  a non-preapproved registry receiver still fails closed. */
   allowRegistryOffer?: boolean;
+  /** False skips the receiver's preapproval read after the send (`landed` is
+   *  then null). `swap` does not use `landed`. */
+  checkLanded?: boolean;
 }
 
 function assertPositive(amount: string): void {
@@ -235,7 +238,7 @@ export async function withdraw(
   // be posed, so it stays unknown rather than guessed.
   const statusAdmin = isRegistry ? opts.instrumentAdmin : instrumentAdmin;
   let landed: boolean | null = null;
-  if (statusAdmin !== undefined) {
+  if (statusAdmin !== undefined && opts.checkLanded !== false) {
     try {
       const st = await relay.preapprovalStatus(
         opts.to,

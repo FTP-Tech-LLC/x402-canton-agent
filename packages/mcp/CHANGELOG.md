@@ -1,5 +1,13 @@
 # @ftptech/canton-x402-mcp
 
+## 2.11.0
+
+### Minor Changes
+
+- Uses `@ftptech/canton-agent-wallet` 2.14.0.
+- `swap_quote` reads each Tradecraft pool's CC preapproval as `swap` does: it does not recommend a slow pool
+  and says when a swap would be refused. The `swap` tool's venue description states the rule.
+
 ## 2.10.0
 
 ### Minor Changes

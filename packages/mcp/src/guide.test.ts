@@ -21,6 +21,11 @@ describe("the guide", () => {
     expect(GUIDE.length).toBeLessThan(6000);
   });
 
+  it("does not send agents to a slow Tradecraft pool for a better quote", () => {
+    expect(GUIDE).not.toContain("quotes more");
+    expect(GUIDE).toMatch(/no CC preapproval takes CC only as a slow offer, up to about 10 minutes, or the CC comes back: name `tradecraft` for it only if the user accepts that/);
+  });
+
   it("says a call pays at most once and that max_cc caps it", () => {
     expect(GUIDE).toMatch(/never call `pay` again for the same purchase/i);
     expect(GUIDE).toMatch(/A `pay` call pays at most once: a seller that answers 402 after being paid is not paid again/);

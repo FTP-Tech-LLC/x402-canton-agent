@@ -18,10 +18,13 @@ import {
   buildLocalTicket,
   buildCantexTicket,
   fetchTicketFromEndpoint,
+  knownCcPoolParty,
+  poolCcStatusText,
   tradecraftMinInput,
   CANTEX_CONNECT_PARTY,
   CANTEX_CONNECT_URL,
   CANTEX_MIN_INPUT_CC,
+  type PoolCcStatus,
   type SwapInstrument,
   type SwapTicket,
   type SwapVenue,
@@ -149,6 +152,10 @@ export interface ResolveSwapTicketOpts {
    *  sale whose output is CC. Run before buying such a ticket (a throw refuses
    *  before the fee), and by auto before quoting (a throw leaves Cantex out). */
   checkCcPreapproval?: () => Promise<void>;
+  /** The pool reader (tradecraftPoolCcStatus) for a CC input to Tradecraft:
+   *  read before its ticket is bought, and on a direct quote's pool. Without
+   *  one the pool counts as unreadable. */
+  poolCcStatus?: (poolParty: string) => Promise<PoolCcStatus>;
   /** Streamed advisory lines, in the order they happen (also returned in
    *  `notes`). The CLI prints them as they come; a tool collects them. */
   onNote?: (note: SwapNote) => void;
@@ -182,6 +189,8 @@ export interface ResolvedSwapTicket {
  *  - `tradecraft`: Tradecraft only.
  *  - `auto`: FREE direct quotes from every eligible venue, best expected output
  *    wins; one venue erroring uses the other. Never pays the endpoint fee.
+ *  - A CC input to a Tradecraft pool without a CC preapproval: auto and the
+ *    default take Cantex if it can, else refuse; a named tradecraft warns.
  */
 export async function resolveSwapTicket(
   opts: ResolveSwapTicketOpts
@@ -223,6 +232,7 @@ export async function resolveSwapTicket(
   // preapproval before the send, so auto quotes Cantex for a token input too.
   // With no venue named a token input still goes to Tradecraft first, as before.
   const tokenInput = !inputIsCC;
+  const namedTradecraft = inputIsCC && opts.venue === "tradecraft" && opts.venueExplicit;
 
   const resolveDirect = async (v: SwapVenue): Promise<SwapTicket> => {
     if (v === "cantex") {
@@ -258,6 +268,9 @@ export async function resolveSwapTicket(
       outInstrument: intent.outInstrument,
     });
   };
+  // A ticket bought before a refusal (the default route's Cantex attempt)
+  // may have cost its fee even when no ticket came back.
+  let feeMayBePaid = false;
   const resolveEndpoint = async (v: SwapVenue): Promise<SwapTicket> => {
     if (!opts.payingFetch) {
       throw new Error(
@@ -269,6 +282,7 @@ export async function resolveSwapTicket(
     // before any ticket validation, so the fetch (and its fee bound) must exist
     // only on the path that actually pays.
     const payingFetch = await opts.payingFetch();
+    feeMayBePaid = true;
     return d.fetchTicketFromEndpoint({
       swapUrl,
       inSymbol: intent.inCanon,
@@ -290,8 +304,50 @@ export async function resolveSwapTicket(
   // which pays no fee, may still try.
   const tcMin = tradecraftMinInput(intent.inCanon);
   const belowTcMin = tcMin !== undefined && Number(amount) < tcMin;
+  // A CC input reaches a Tradecraft pool without a CC preapproval as an offer
+  // the pool may take until its 10-minute deadline to accept, or not take (the
+  // input then comes back). Only a named tradecraft venue goes ahead, warned.
+  const slowPool = async (pool: string | undefined): Promise<{ pool: string; s: PoolCcStatus } | undefined> => {
+    if (!inputIsCC) return undefined;
+    const s: PoolCcStatus =
+      pool === undefined
+        ? { kind: "unknown", why: "this wallet does not know its party" }
+        : opts.poolCcStatus
+          ? await opts.poolCcStatus(pool)
+          : { kind: "unknown", why: "no pool reader was given" };
+    return s.kind === "direct" ? undefined : { pool: pool ?? `CC/${intent.outCanon}`, s };
+  };
+  const slowRefusal = (slow: { pool: string; s: PoolCcStatus }, cantexFailed?: string): Error => {
+    const text = poolCcStatusText(slow.pool, slow.s);
+    const named = `name the tradecraft venue (CLI --venue tradecraft, MCP venue "tradecraft")`;
+    return new Error(
+      (slow.s.kind === "unknown"
+        ? `swap: ${text}`
+        : `swap: Tradecraft pools currently take CC only as a slow offer that can take minutes or come back (${text})`) +
+        (cantexFailed !== undefined ? `, and Cantex could not quote it (${cantexFailed})` : "") +
+        (feeMayBePaid ? ". The swap input was not sent, but the Cantex ticket fee may already be paid" : ". Nothing was paid or sent") +
+        (slow.s.kind === "unknown"
+          ? `. Try again in a minute. To send anyway, ${named}: without a CC preapproval the swap can take up to about 10 minutes or come back`
+          : `. To accept that, ${named}`) +
+        (cantexRuledOut ? `. Or swap ${CANTEX_MIN_INPUT_CC} CC or more for Cantex` : ". Or try Cantex again shortly")
+    );
+  };
+  const gate = async (pool: string | undefined): Promise<void> => {
+    const slow = await slowPool(pool);
+    if (slow === undefined) return;
+    if (!namedTradecraft) throw slowRefusal(slow);
+    note(
+      "warn",
+      `${poolCcStatusText(slow.pool, slow.s)}${slow.s.kind === "unknown" ? "; without one" : ", so"} the swap can take ` +
+        "up to about 10 minutes, or the input comes back unswapped"
+    );
+  };
   const resolveOne = async (v: SwapVenue): Promise<SwapTicket> => {
-    if (opts.direct) return resolveDirect(v);
+    if (opts.direct) {
+      const t = await resolveDirect(v);
+      if (v === "tradecraft") await gate(t.poolParty);
+      return t;
+    }
     if (v === "tradecraft" && belowTcMin) {
       throw new Error(
         `swap: ${amount} ${intent.inCanon} is below Tradecraft's advertised minimum of ${tcMin} ${intent.inCanon}, ` +
@@ -317,6 +373,7 @@ export async function resolveSwapTicket(
             `this pair is in the wallet's built-in table, so the swap goes ahead`
         );
       }
+      if (inputIsCC) await gate(knownCcPoolParty(intent.outCanon, trustedAmmCid));
     } else if (intent.outInstrument === null && opts.checkCcPreapproval) {
       // A Cantex sale for CC: the preapproval check is free, the ticket is not.
       await opts.checkCcPreapproval();
@@ -344,9 +401,19 @@ export async function resolveSwapTicket(
     else if (!cantexRuledOut) candidates.push("cantex");
     candidates.push("tradecraft");
     const settled = await Promise.allSettled(candidates.map(resolveDirect));
-    const ok = settled
+    let ok = settled
       .filter((x) => x.status === "fulfilled")
       .map((x) => (x as PromiseFulfilledResult<SwapTicket>).value);
+    const tc = ok.find((t) => t.venue === "tradecraft");
+    const slow = tc ? await slowPool(tc.poolParty) : undefined;
+    if (slow !== undefined) ok = ok.filter((t) => t !== tc);
+    if (ok.length === 0 && slow !== undefined) {
+      const cx = settled[candidates.indexOf("cantex")];
+      throw slowRefusal(
+        slow,
+        cx?.status === "rejected" ? (cx.reason instanceof Error ? cx.reason.message : String(cx.reason)).replace(/^swap: /, "").slice(0, 200) : undefined
+      );
+    }
     if (ok.length === 0) {
       const why = settled.find((r) => r.status === "rejected") as
         | PromiseRejectedResult
@@ -373,7 +440,8 @@ export async function resolveSwapTicket(
     note(
       "info",
       `auto: ${ok.map((t) => `${t.venue} ~${t.quote}`).join(", ")} -> chose ${ticket.venue}` +
-        (skipped.length > 0 ? ` (no quote from ${skipped.join("; ")})` : "")
+        (skipped.length > 0 ? ` (no quote from ${skipped.join("; ")})` : "") +
+        (slow !== undefined ? ` (tradecraft left out: ${poolCcStatusText(slow.pool, slow.s)})` : "")
     );
   } else if (opts.venue === "cantex") {
     if (tokenInput && !opts.venueExplicit) {
@@ -425,7 +493,7 @@ export async function resolveSwapTicket(
         `the pool may not take it, and the input then comes back or waits in an offer until it expires (claim returns it). Proceeding without a ticket.`
     );
   }
-  return { ticket, notes };
+  return { ticket: namedTradecraft ? { ...ticket, allowPoolOffer: true } : ticket, notes };
 }
 
 /**

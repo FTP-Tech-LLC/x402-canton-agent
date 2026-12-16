@@ -95,7 +95,7 @@ import {
 import { isTrustedRegistryAdmin, resolveSwapSymbol } from "./registry-parties.js";
 import { mergeHoldings, mergeAllRegistryHoldings } from "./merge.js";
 import { withdraw } from "./withdraw.js";
-import { executeSwap, checkCantexCcPreapproval } from "./swap.js";
+import { executeSwap, checkCantexCcPreapproval, tradecraftPoolCcStatus } from "./swap.js";
 import {
   resolveSwapIntent,
   resolveSwapTicket,
@@ -855,6 +855,8 @@ async function main(): Promise<void> {
         const refusal = await swapNotCovered(swapRelay, existing.party, intent, amount, fee);
         if (refusal) return fail(refusal);
       }
+      // One read of a Tradecraft pool's CC preapproval, for the routing and the send.
+      const poolCcStatus = existing && swapRelay ? tradecraftPoolCcStatus(swapRelay, existing) : undefined;
       const { ticket } = await resolveSwapTicket({
         intent,
         amount,
@@ -873,6 +875,7 @@ async function main(): Promise<void> {
               },
             }
           : {}),
+        ...(poolCcStatus ? { poolCcStatus } : {}),
         payingFetch: async () => {
           const relayUrl =
             resolveRelayUrl(args) ?? existing?.relayUrl ?? fail(MISSING_RELAY_HELP);
@@ -908,6 +911,7 @@ async function main(): Promise<void> {
         apiKey: API_KEY,
         preapproveOutput: !boolFlag(args, "--no-preapprove"),
         waitForOutput: wait,
+        poolCcStatus,
       });
       if (sr.ccPreapproval) {
         console.log(

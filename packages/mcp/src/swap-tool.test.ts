@@ -329,6 +329,13 @@ describe("swap tool", () => {
     expect(r.text).toContain("routed note");
   });
 
+  it("one Tradecraft pool reader goes to the router and the send, so a swap reads its pool once", async () => {
+    await swap(open, { in: "CC", out: "USDCx", amount: "60", venue: "tradecraft" });
+    const read = calls.resolveTicket[calls.resolveTicket.length - 1]!["poolCcStatus"];
+    expect(typeof read).toBe("function");
+    expect(calls.execute[0]!["poolCcStatus"]).toBe(read);
+  });
+
   it("neither leg CC: refused under any per-tx/daily cap, allowed when none is set", async () => {
     ticket = { ...ticket, quote: "0.0001", inInstrument: USDCX, outInstrument: KNOWN_INSTRUMENTS["CBTC"]! };
     const blocked = await swap({ ...open, dailyCap: 100 }, { in: "USDCx", out: "CBTC", amount: "5" });

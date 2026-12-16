@@ -31,6 +31,8 @@ const POOLS = {
 
 const calls: string[] = [];
 let tradecraftDown = false;
+/** What the relay says of a pool's CC preapproval (`down`: it answers 503). */
+let poolStatus: "direct" | "offer" | "down" = "direct";
 
 function venues(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const url = String(input instanceof Request ? input.url : input);
@@ -60,6 +62,12 @@ function venues(input: RequestInfo | URL, init?: RequestInit): Promise<Response>
       },
     });
   }
+  // The relay's public read of a pool's CC preapproval.
+  const pre = /^https:\/\/relay\.test\/v1\/merchants\/([^/]+)\/preapproval-status\?/.exec(url);
+  if (pre) {
+    if (poolStatus === "down") return Promise.resolve(new Response("busy", { status: 503 }));
+    return json({ merchant: decodeURIComponent(pre[1]!), transferKind: poolStatus, hasPreapproval: poolStatus === "direct" });
+  }
   return Promise.resolve(new Response("not found", { status: 404 }));
 }
 
@@ -84,6 +92,7 @@ async function tool(args: Record<string, unknown>, policy: Record<string, unknow
 beforeEach(() => {
   calls.length = 0;
   tradecraftDown = false;
+  poolStatus = "direct";
   vi.stubGlobal("fetch", venues);
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -195,8 +204,10 @@ describe("quoteSwap", () => {
     expect(q.text).toContain("- tradecraft: no quote right now (its API did not answer)");
   });
 
+  const direct = async () => ({ kind: "direct" as const });
+
   it("below Tradecraft's minimum it says swap would refuse, and drops the direct path's 'Proceeding'", async () => {
-    const q = await quoteSwap({ intent: intent as never, amount: "5", dsoParty: MAINNET_DSO });
+    const q = await quoteSwap({ intent: intent as never, amount: "5", dsoParty: MAINNET_DSO, poolCcStatus: direct });
     expect(q.text).toContain(
       "swap with no venue would refuse this: 5 CC is below Tradecraft's advertised minimum of 6 CC, and the pool would not take it. A direct or auto swap pays no ticket fee and may still try."
     );
@@ -205,7 +216,7 @@ describe("quoteSwap", () => {
   });
 
   it("without a DSO party, says Cantex was not quoted and swap may differ", async () => {
-    const q = await quoteSwap({ intent: intent as never, amount: "100", dsoParty: undefined });
+    const q = await quoteSwap({ intent: intent as never, amount: "100", dsoParty: undefined, poolCcStatus: direct });
     expect(q.text).not.toContain("- cantex");
     expect(q.text).toContain("Cantex was not quoted: no DSO party is pinned for this network");
     expect(calls.some((c) => c.includes("api.cantex.io"))).toBe(false);
@@ -324,8 +335,11 @@ describe("swap_quote tool", () => {
         "Unless direct: true or venue auto, swap also pays a 0.01 CC ticket fee. On Tradecraft the ticket carries a minimum output; a direct or auto swap fills at market unless CANTON_AGENT_TRADECRAFT_MEMO_KEY is set.",
       ].join("\n")
     );
-    // Free: nothing reaches the paid swap endpoint, the relay or a ledger.
-    expect(calls.every((c) => c.includes("api.tradecraft.fi") || c.includes("api.cantex.io"))).toBe(true);
+    // Free: nothing reaches the paid swap endpoint or a ledger; the relay gets
+    // one public read, of the pool's CC preapproval, for both routes.
+    const relayRead = /^GET https:\/\/relay\.test\/v1\/merchants\/[^/]+\/preapproval-status\?/;
+    expect(calls.every((c) => c.includes("api.tradecraft.fi") || c.includes("api.cantex.io") || relayRead.test(c))).toBe(true);
+    expect(calls.filter((c) => relayRead.test(c))).toHaveLength(1);
     // Each venue is asked once, though two routes read its answer.
     expect(calls.filter((c) => c.includes("api.cantex.io"))).toHaveLength(1);
     expect(calls.filter((c) => c.includes("quoteForFixedInput"))).toHaveLength(1);
@@ -351,6 +365,43 @@ describe("swap_quote tool", () => {
     expect(r.text).toContain("swap with no venue would use tradecraft");
     expect(r.text).toContain("Cantex Connect minimum is 50 CC (got 10 CC); routing to Tradecraft");
     expect(calls.some((c) => c.includes("api.cantex.io"))).toBe(false);
+  });
+
+  it("a CC input to a pool without a CC preapproval: its line says so, and below 50 CC swap with no venue refuses it", async () => {
+    poolStatus = "offer";
+    const r = await tool({ in: "CC", out: "USDCx", amount: "10" });
+    expect(r.isError).toBe(true);
+    expect(r.text).toBe(
+      [
+        "Free quotes for 10 CC -> USDCx. Nothing moved; prices move.",
+        "- tradecraft: ~0.961 USDCx; its pool has no CC preapproval, so CC waits there as an offer for up to about 10 minutes, or comes back",
+        'swap would fail now: the Tradecraft pool takes CC only as a slow offer, which swap sends only with venue "tradecraft"; Cantex takes 50 CC or more.',
+      ].join("\n")
+    );
+  });
+
+  it("50 CC or more to a pool without a CC preapproval: Cantex, never the slow pool, though it quotes more", async () => {
+    poolStatus = "offer";
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("api.cantex.io")) {
+        const body = JSON.parse(String(init?.body)) as { buyInstrumentId: string; buyInstrumentAdmin: string; sellAmount: string };
+        return new Response(JSON.stringify({ memo: body.buyInstrumentId, returned: { amount: String(Number(body.sellAmount) * 0.09), instrument_id: body.buyInstrumentId, instrument_admin: body.buyInstrumentAdmin } }));
+      }
+      return venues(input, init);
+    });
+    const r = await tool({ in: "CC", out: "USDCx", amount: "100" });
+    expect(r.isError).toBe(false);
+    expect(r.text).toContain("- tradecraft: ~9.61 USDCx; its pool has no CC preapproval, so CC waits there as an offer for up to about 10 minutes, or comes back");
+    expect(r.text).toContain("swap with no venue would use cantex.");
+    expect(r.text).not.toContain('venue "tradecraft"');
+  });
+
+  it("a pool status the relay cannot give is said as such, with a retry first, not as a slow pool", async () => {
+    poolStatus = "down";
+    const r = await tool({ in: "CC", out: "USDCx", amount: "10" });
+    expect(r.text).toContain("- tradecraft: ~0.961 USDCx; its pool's CC preapproval could not be read (the relay answered HTTP 503)");
+    expect(r.text).toContain("swap would fail now: the Tradecraft pool's CC preapproval could not be read; try again in a minute; Cantex takes 50 CC or more.");
+    expect(r.text).not.toContain("slow offer");
   });
 
   it("a token input goes to Tradecraft, as swap sends it", async () => {
