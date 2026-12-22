@@ -85,6 +85,10 @@ export interface PayOpts extends EnsureWalletOpts {
   /** Forwarded to the relay signer: called for every transfer it signs
    *  (see makeRelaySigner `onSigned`). */
   onSigned?: (signed: { instrument: string; amount: string }) => void;
+  /** Forwarded to the client: checks the URL that answered 402 before anything
+   *  is signed, and each URL of the same origin the paid request is redirected
+   *  to. Throw to refuse. */
+  checkPaymentUrl?: (url: string) => void | Promise<void>;
 }
 
 /**
@@ -272,6 +276,7 @@ export async function makePayingFetchForWallet(
     | "defaultAsset"
     | "payableInstruments"
     | "onSigned"
+    | "checkPaymentUrl"
   >,
   lockHome?: string
 ): Promise<typeof globalThis.fetch> {
@@ -302,6 +307,7 @@ export async function makePayingFetchForWallet(
       : {}),
     ...(opts.paidResends !== undefined ? { paidResends: opts.paidResends } : {}),
     ...(selectRequirements ? { selectRequirements } : {}),
+    ...(opts.checkPaymentUrl !== undefined ? { checkPaymentUrl: opts.checkPaymentUrl } : {}),
   });
 
   // Probe first WITHOUT the lock — only a request that actually challenges 402

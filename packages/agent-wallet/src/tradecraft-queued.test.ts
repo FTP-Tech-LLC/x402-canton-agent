@@ -409,6 +409,45 @@ describe("tcSetup / tcStatus", () => {
     }
   });
 
+  it("reports each funding before it is submitted and once it committed, so a later leg's failure hides neither", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(Number(1792248875467357n / 1000n) + 5_000));
+    try {
+      const USDCX_POOL: TcPool = {
+        ...POOL,
+        ammId: "TC CC/USDCx LP",
+        instruments: { CC: { admin: DSO, id: "Amulet" }, USDCx: { admin: "usdcx::1220", id: "USDCx" } },
+      };
+      const ccAlloc = {
+        ...allocRow("Amulet", DSO, null),
+        contractId:
+          "0066384937ba8b874e35c0e37a6de851dce8cd84ea07452ba834a59201a4cb4f9dca1212202090ed4333ef37961013357e13e0bcdc5e3f9699c5fd9db46fa8cd1a2a79f9ac",
+      };
+      (ccAlloc.interfaceViews[0]!.viewValue.allocation.meta as { values: Record<string, string> }).values["tradecraft.fi/amm-id"] =
+        "TC CC/USDCx LP";
+      const usdcxAlloc = allocRow("USDCx", "usdcx::1220", null);
+      (usdcxAlloc.interfaceViews[0]!.viewValue.allocation.meta as { values: Record<string, string> }).values["tradecraft.fi/amm-id"] =
+        "TC CC/USDCx LP";
+      // Every prepare answers the CC top-up, so the USDCx leg after it is refused before signing.
+      const relay = fakeRelay({ batcher: true, allocs: [ccAlloc, usdcxAlloc] }, fixture("mainnet-tc-fund-cc.b64"));
+      relay.holdings.mockResolvedValue({ party: AGENT, complete: true, instruments: [{ admin: DSO, id: "Amulet", total: "20", holdings: [{ cid: "h1", amount: "20.0000000000", locked: false }] }] });
+      const factory = { factoryId: "00f", choiceContextData: { values: {} }, disclosedContracts: [] };
+      relay.resolveAllocationFactory.mockResolvedValue(factory);
+      (relay as unknown as { resolveSettlementFactory: unknown }).resolveSettlementFactory = vi.fn(async () => factory);
+      const events: string[] = [];
+      await expect(
+        tcSetup(ctxWith(relay), USDCX_POOL, { CC: "6", USDCx: "1" }, {
+          onFunding: (sym) => void events.push(`funding ${sym}`),
+          onFunded: (sym, amount) => void events.push(`funded ${sym} ${amount}`),
+        })
+      ).rejects.toThrow(/refusing to sign/);
+      expect(relay.submitExecute).toHaveBeenCalledTimes(1);
+      expect(events).toEqual(["funding CC", "funded CC 6", "funding USDCx"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("recognises contract contention, and nothing else, as retryable", () => {
     expect(isContractContention(new Error("... LOCAL_VERDICT_LOCKED_CONTRACTS ..."))).toBe(true);
     expect(isContractContention(new Error("CONTRACT_NOT_FOUND"))).toBe(true);

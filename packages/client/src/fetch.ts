@@ -18,6 +18,8 @@
  * - Idempotency: callers should treat the wrapped fetch as
  *   at-most-twice. If the second response is still 402 we throw —
  *   no infinite-loop retries.
+ * - Redirects: a 402 from another origin than the URL requested is not paid,
+ *   and the paid request follows a redirect only within that origin.
  */
 
 import {
@@ -67,16 +69,23 @@ export interface WrapFetchOptions {
   paidResends?: number;
   /** Injectable sleep (tests). Default `setTimeout`. */
   sleep?: (ms: number) => Promise<void>;
+  /** Checks a URL the payment would go to: the URL that answered 402, before
+   *  anything is signed, and each URL of the same origin the paid request is
+   *  redirected to. Throw to refuse. */
+  checkPaymentUrl?: (url: string) => void | Promise<void>;
 }
 
 export class X402PaymentError extends Error {
+  /** Where the merchant redirected the paid request, when that was another origin. */
+  readonly location?: string;
   constructor(
     message: string,
     public readonly code: X402PaymentErrorCode,
-    options?: { cause?: unknown }
+    options?: { cause?: unknown; location?: string }
   ) {
     super(message, options);
     this.name = "X402PaymentError";
+    if (options?.location !== undefined) this.location = options.location;
   }
 }
 
@@ -86,11 +95,17 @@ export type X402PaymentErrorCode =
   | "NO_ACCEPTABLE_SCHEME"
   | "PAYMENT_REJECTED"
   /**
+   * The 402 came from another origin than the URL requested, after a redirect.
+   * Nothing was signed; request that URL directly to pay it.
+   */
+  | "CROSS_ORIGIN_REDIRECT"
+  /**
    * The facilitator could not confirm the payment. It MAY have settled
    * on-ledger. Do not pay again from this outcome — read the payer's balance or
    * the merchant's receipt first. Also thrown when the paid request fails in
-   * transit, or is redirected and then answered 402 or refused for its header,
-   * or is still answered 5xx after the same payment was re-sent.
+   * transit, is redirected to another origin (the payment is not sent there;
+   * `location` names it), is redirected and then answered 402 or refused for its
+   * header, or is still answered 5xx after the same payment was re-sent.
    *
    * Distinct from PAYMENT_REJECTED because `code` is the only machine-readable
    * field on this error, and an integrator branches on it. The ambiguity guard
@@ -136,6 +151,19 @@ export function wrapFetchWithCantonPayment(
 
     const first = await fetch(input, init);
     if (first.status !== 402) return first;
+    const named = new URL(request?.url ?? String(input), (globalThis as { location?: { href?: string } }).location?.href);
+    const at = first.url || named.href;
+    // A 402 from another origin would take the payment where the caller never sent the request.
+    if (new URL(at).origin !== named.origin) {
+      await first.body?.cancel().catch(() => undefined);
+      throw new X402PaymentError(
+        `the 402 came from ${at} after a redirect from ${named.origin}, another origin, so nothing was ` +
+          `signed. Request that URL directly to pay it`,
+        "CROSS_ORIGIN_REDIRECT"
+      );
+    }
+    await options.checkPaymentUrl?.(at);
+    const mode = init?.redirect ?? request?.redirect ?? "follow";
 
     const requiredHeader = first.headers.get(HEADER_PAYMENT_REQUIRED_V2);
     if (!requiredHeader) {
@@ -257,22 +285,87 @@ export function wrapFetchWithCantonPayment(
       retryHeaders.set(HEADER_PAYMENT_SIGNATURE_V2, signatureHeader);
       // Already aborted: the paid request is never sent, so the abort stands.
       if (signal?.aborted) throw signal.reason;
-      const sendPaid = async (): Promise<Response> => {
-        try {
-          return await fetch(replay?.clone() ?? input, { ...init, headers: retryHeaders });
-        } catch (err) {
-          // Redirects are followed, so even a refused connection can be a later
-          // hop failing after the merchant settled.
-          throw new X402PaymentError(
-            `the paid request failed in transit, so the payment may already have ` +
-              `settled on-ledger and this client will NOT pay again. Check the ` +
-              `payer's balance / the merchant's receipt before retrying`,
-            "PAYMENT_UNCONFIRMED",
-            { cause: err }
-          );
+      /** The paid request, which follows a redirect as fetch would, but only within
+       *  the named URL's origin: a redirect elsewhere does not get the payment. */
+      const sendPaid = async (): Promise<{ resp: Response; hops: number }> => {
+        let url = named.href;
+        let method = (init?.method ?? request?.method ?? "GET").toUpperCase();
+        let body: RequestInit["body"] | undefined = init?.body;
+        const headers = new Headers(retryHeaders);
+        for (let hops = 0; ; hops++) {
+          let resp: Response;
+          try {
+            resp =
+              hops === 0
+                ? await fetch(replay?.clone() ?? input, { ...init, headers, redirect: mode === "follow" ? "manual" : mode })
+                : await fetch(url, {
+                    ...init,
+                    method,
+                    headers,
+                    ...(body !== undefined ? { body } : {}),
+                    ...(signal ? { signal } : {}),
+                    redirect: "manual",
+                  });
+          } catch (err) {
+            // Conservative: a later hop, or a redirect the caller's "error" mode refused, comes after the merchant got the payment.
+            throw new X402PaymentError(
+              `the paid request failed in transit, so the payment may already have ` +
+                `settled on-ledger and this client will NOT pay again. Check the ` +
+                `payer's balance / the merchant's receipt before retrying`,
+              "PAYMENT_UNCONFIRMED",
+              { cause: err }
+            );
+          }
+          if (mode === "follow" && resp.type === "opaqueredirect") {
+            throw unconfirmed("the merchant answered the paid request with a redirect this runtime does not let the client read");
+          }
+          const location = mode === "follow" && REDIRECT_STATUSES.has(resp.status) ? resp.headers.get("location") : null;
+          if (location === null) return { resp, hops };
+          await resp.body?.cancel().catch(() => undefined);
+          let target: URL;
+          try {
+            target = new URL(location, url);
+          } catch {
+            throw unconfirmed(`the merchant answered the paid request with HTTP ${resp.status} to a Location that is not a URL`);
+          }
+          if (target.origin !== named.origin) {
+            const settled = settlementOf(resp);
+            throw new X402PaymentError(
+              `the merchant answered the paid request with HTTP ${resp.status} to ${target.href}, another origin, ` +
+                `and this client does not send the payment there` +
+                (settled !== undefined ? ` (it reported the settlement ${settled})` : "") +
+                `. The payment may already have settled on-ledger, so this client will NOT pay again. Check the ` +
+                `payer's balance / the merchant's receipt; what was paid for may be at that URL`,
+              "PAYMENT_UNCONFIRMED",
+              { location: target.href }
+            );
+          }
+          if (hops >= MAX_PAID_REDIRECTS) {
+            throw unconfirmed(`the paid request was redirected ${MAX_PAID_REDIRECTS} times`);
+          }
+          try {
+            await options.checkPaymentUrl?.(target.href);
+          } catch (err) {
+            throw new X402PaymentError(
+              `the merchant redirected the paid request to ${target.href}, where this client does not send the ` +
+                `payment, so it may already have settled on-ledger and this client will NOT pay again. Check the ` +
+                `payer's balance / the merchant's receipt before retrying`,
+              "PAYMENT_UNCONFIRMED",
+              { cause: err, location: target.href }
+            );
+          }
+          // fetch's rule: 303, and 301 or 302 after a POST, turn the request into a GET without a body.
+          if (resp.status === 303 ? method !== "GET" && method !== "HEAD" : resp.status <= 302 && method === "POST") {
+            method = "GET";
+            body = null;
+            for (const h of BODY_HEADERS) headers.delete(h);
+          } else if (body === undefined && replay?.body) {
+            body = await replay.clone().arrayBuffer();
+          }
+          url = target.href;
         }
       };
-      let resp = await sendPaid();
+      let { resp, hops } = await sendPaid();
       // A 5XX IS NOT THE END OF THE PAYMENT. Our express middleware settles
       // before the handler and, on a 5xx, gives the ticket back so the SAME
       // header is served again ("retry the same payment"); the facilitator
@@ -283,15 +376,16 @@ export function wrapFetchWithCantonPayment(
       // have delivered.
       const firstStatus = resp.status;
       let resent = 0;
-      while (isServerError(resp.status) && !resp.redirected && resent < paidResends) {
+      while (isServerError(resp.status) && hops === 0 && !resp.redirected && resent < paidResends) {
         await resp.body?.cancel().catch(() => undefined);
         await sleep(Math.min(baseMs * 2 ** resent, capMs));
         resent += 1;
-        resp = await sendPaid();
+        ({ resp, hops } = await sendPaid());
       }
+      const redirected = hops > 0 || resp.redirected;
       if (isServerError(resp.status)) {
         await resp.body?.cancel().catch(() => undefined);
-        if (resp.redirected) throw unconfirmedAfterRedirect(resp.status);
+        if (redirected) throw unconfirmedAfterRedirect(resp.status);
         const settled = settlementOf(resp);
         throw unconfirmed(
           `the merchant answered HTTP ${resp.status} to the paid request` +
@@ -303,11 +397,12 @@ export function wrapFetchWithCantonPayment(
         await throwIfEdgeRejectedPaymentHeader(
           resp,
           signatureHeader.length,
-          resent > 0 ? firstStatus : undefined
+          resent > 0 ? firstStatus : undefined,
+          redirected
         );
         return resp;
       }
-      if (resp.redirected) throw unconfirmedAfterRedirect(resp.status);
+      if (redirected) throw unconfirmedAfterRedirect(resp.status);
       const reason = await read402Reason(resp);
       if (resent > 0) {
         throw unconfirmed(
@@ -385,7 +480,9 @@ async function throwIfEdgeRejectedPaymentHeader(
   sentHeaderBytes: number,
   /** Status of an earlier send of this same payment, when this is a re-send:
    *  that send reached the merchant, so "nothing settled" no longer holds. */
-  earlierStatus?: number
+  earlierStatus: number | undefined,
+  /** The paid request was redirected before this answer. */
+  redirected: boolean
 ): Promise<void> {
   if (resp.status !== 431 && resp.status !== 400) return;
   if (resp.status === 400) {
@@ -397,7 +494,7 @@ async function throwIfEdgeRejectedPaymentHeader(
     }
     if (!/Request Header Or Cookie Too Large/i.test(body)) return;
   }
-  if (resp.redirected) throw unconfirmedAfterRedirect(resp.status);
+  if (redirected) throw unconfirmedAfterRedirect(resp.status);
   if (earlierStatus !== undefined) {
     throw unconfirmed(
       `the merchant answered HTTP ${earlierStatus} to the paid request and its edge refused ` +
@@ -419,6 +516,11 @@ async function throwIfEdgeRejectedPaymentHeader(
 /** Default `paidResends`: re-sends of the SAME signed payment after the paid
  *  request is answered 5xx, spaced by the payment backoff (3 s, then 6 s). */
 const PAID_RESENDS = 2;
+
+/** The answers fetch follows, its limit on them, and the headers it drops with a body. */
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_PAID_REDIRECTS = 20;
+const BODY_HEADERS = ["content-encoding", "content-language", "content-location", "content-type"];
 
 function isServerError(status: number): boolean {
   return status >= 500 && status <= 599;
@@ -525,8 +627,8 @@ export function readPaymentResponseHeader<T = unknown>(
  * `fetchWithPayment` runs (decode the PAYMENT-REQUIRED header → keep exact
  * entries the optional networkFilter allows → narrow to the methods THIS signer
  * can produce → `selectRequirements ?? compatible[0]`). Returns the chosen
- * entry, or `undefined` when it cannot tell (non-402, missing or malformed
- * header, no compatible entry).
+ * entry, or `undefined` when it cannot tell (non-402, a 402 reached through a
+ * redirect, missing or malformed header, no compatible entry).
  *
  * A caller that must decide something BEFORE paying — whether to serialize the
  * pay, whether the quoted amount fits a budget it is about to fund — reads the
@@ -539,7 +641,7 @@ export function peekChosenRequirement(
   signer: CantonSigner,
   options: WrapFetchOptions = {}
 ): PaymentRequirements | undefined {
-  if (response.status !== 402) return undefined;
+  if (response.status !== 402 || response.redirected) return undefined;
   const header = response.headers.get(HEADER_PAYMENT_REQUIRED_V2);
   if (!header) return undefined;
   let required: X402PaymentRequired;

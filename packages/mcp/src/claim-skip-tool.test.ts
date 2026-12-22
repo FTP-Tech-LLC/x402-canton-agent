@@ -172,7 +172,7 @@ describe("swap passes claimSkip on to executeSwap", () => {
       const r = await call("swap", swapArgs, extra);
       expect(r.isError).toBe(false);
       expect(seen.executeOpts).toHaveLength(1);
-      expect(Object.keys(seen.executeOpts[0]!)).toEqual(["amount", "ticket", "apiKey", "waitForOutput", "wallet", "relay", "poolCcStatus"]);
+      expect(Object.keys(seen.executeOpts[0]!)).toEqual(["amount", "ticket", "apiKey", "waitForOutput", "wallet", "relay", "poolCcStatus", "onInputSend"]);
     }
   });
 });

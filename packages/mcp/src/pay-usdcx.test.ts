@@ -106,19 +106,19 @@ describe("pay asset: which options reach the paying fetch", () => {
     const h = harness({ newTools: true });
     await h.call({});
     expect(h.seen).toHaveLength(1);
-    expect(h.seen[0]).toEqual({ maxPaymentValue: "5", defaultAsset: "CC", onSigned: expect.any(Function) });
+    expect(h.seen[0]).toEqual({ maxPaymentValue: "5", defaultAsset: "CC", onSigned: expect.any(Function), checkPaymentUrl: expect.any(Function) });
   });
 
   it("asset omitted, no newTools: exactly 2.3.0's options (no preferred or default entry)", async () => {
     const h = harness({});
     await h.call({});
-    expect(h.seen[0]).toEqual({ maxPaymentValue: "5", onSigned: expect.any(Function) });
+    expect(h.seen[0]).toEqual({ maxPaymentValue: "5", onSigned: expect.any(Function), checkPaymentUrl: expect.any(Function) });
   });
 
   it('asset "CC": only the preferred entry is added', async () => {
     const h = harness({});
     await h.call({ asset: "CC" });
-    expect(h.seen[0]).toEqual({ maxPaymentValue: "5", preferAsset: "CC", onSigned: expect.any(Function) });
+    expect(h.seen[0]).toEqual({ maxPaymentValue: "5", preferAsset: "CC", onSigned: expect.any(Function), checkPaymentUrl: expect.any(Function) });
   });
 
   it('asset "USDCx": consent to USDCx, its ceiling, one signature', async () => {

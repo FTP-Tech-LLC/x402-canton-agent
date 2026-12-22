@@ -1,5 +1,27 @@
 # @ftptech/x402-canton-client
 
+## 1.5.0
+
+### Minor Changes
+
+- dd98aaa: A payment no longer goes to another origin through a redirect. Node's fetch sent the `PAYMENT-SIGNATURE` header on to whatever URL a merchant redirected to.
+
+  - A 402 that a redirect brought from another origin is not paid: the new code `CROSS_ORIGIN_REDIRECT` is thrown before anything is signed.
+  - The paid request follows a redirect only within the origin of the URL requested, with the same `PAYMENT-SIGNATURE` and fetch's method rules. A merchant that redirects the paid request to its own content (express.static adding a slash) is still served.
+  - A redirect of the paid request to another origin is `PAYMENT_UNCONFIRMED`, and the payment is not sent there. `X402PaymentError.location` names that URL.
+  - The option `checkPaymentUrl` checks the URL that answered 402 before signing, and each redirect of the paid request. Throw to refuse.
+  - `peekChosenRequirement` finds nothing to pay in a 402 reached through a redirect.
+
+### Patch Changes
+
+- Updated dependencies [de48203]
+- Updated dependencies [dd98aaa]
+- Updated dependencies [dd98aaa]
+- Updated dependencies [de48203]
+- Updated dependencies [76ec6b1]
+  - @ftptech/x402-canton-core@1.10.1
+  - @ftptech/x402-canton-ledger@0.6.8
+
 ## 1.4.1
 
 ### Patch Changes

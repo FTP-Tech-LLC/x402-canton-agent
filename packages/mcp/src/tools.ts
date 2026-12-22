@@ -101,6 +101,8 @@ export interface PayingFetchOpts {
   maxPaymentValueByInstrument?: Readonly<Record<string, string>>;
   /** Called for every transfer the signer signs. */
   onSigned?: (signed: { instrument: string; amount: string }) => void;
+  /** Checks a URL a payment would go to (see the client's `checkPaymentUrl`). */
+  checkPaymentUrl?: (url: string) => void | Promise<void>;
   /** `0` means this call builds its payment once, with no retry of building it
    *  (pay asks for it whenever max_cc is set, and for USDCx). A signed payment
    *  is never paid again on a 402 whatever this is.
@@ -1101,11 +1103,15 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
         // is read only here, so every other wallet is untouched when it is down.
         // The request may not be redirected, so the URL that gets paid is the
         // URL that was checked; the init reaches the probe and the paid request
-        // alike. D's gatePolicy keeps allowDomains and payScope; for USDCx it
-        // only drops the CC day and the funded ceiling.
+        // alike. Any other wallet pays only within the origin of `url` (the
+        // client's rule), at URLs that pass these same checks. D's gatePolicy
+        // keeps allowDomains and payScope; for USDCx it only drops the CC day and
+        // the funded ceiling.
         const catalogOnly = isCatalogOnly(gatePolicy);
-        assertPayAllowed(gatePolicy, led, url, catalogOnly ? await readCatalog() : undefined);
+        const catalog = catalogOnly ? await readCatalog() : undefined;
+        assertPayAllowed(gatePolicy, led, url, catalog);
         assertNotRelay(url, w.relayUrl);
+        const relayUrl = w.relayUrl;
         if (asset === "USDCx") {
           usdcxCeiling = assertUsdcxPayAllowed(policy, led);
           assetOpts = {
@@ -1176,6 +1182,10 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
             if (signed.instrument === USDCX_INSTRUMENT_KEY) signedU += toNum(signed.amount);
             else if (signed.instrument.endsWith("|Amulet")) signedCC += toNum(signed.amount);
           },
+          checkPaymentUrl: (u) => {
+            assertPayAllowed(gatePolicy, led, u, catalog);
+            assertNotRelay(u, relayUrl);
+          },
           ...assetOpts,
         });
         let res;
@@ -1200,7 +1210,7 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
           ...(usdcxCeiling === undefined
             ? { amountCC: spent }
             : { asset: "USDCx", amount: spentU, ...(spent > 0 ? { amountCC: spent } : {}) }),
-          detail: `${new URL(url).host} (HTTP ${res.status})`,
+          detail: `${new URL(res.url || url).host} (HTTP ${res.status})`,
           updateId,
           ok: res.ok,
         });
@@ -1433,6 +1443,8 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
       let sentUpdateId: string | undefined;
       // CC this call has written to the spend ledger: the fee, then the input.
       let bookedCC = 0;
+      // The CC input, once executeSwap is about to send it.
+      let inputCC = 0;
       // The router's advisory lines, kept for the error text too: a refusal
       // after "routing to Tradecraft" makes sense only with that line.
       const routeNotes: string[] = [];
@@ -1594,6 +1606,9 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
           relay: relayFor(w),
           poolCcStatus,
           ...(claimSkip !== undefined ? { claimSkip } : {}),
+          onInputSend: () => {
+            if (inputIsCC) inputCC = amountNum;
+          },
         });
         sentUpdateId = sr.sentUpdateId;
         // A Cantex sale for CC first creates the wallet's CC preapproval, which
@@ -1721,10 +1736,12 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
         // What left the wallet in this call and is not in the spend ledger yet
         // (a fee paid before the ticket failed, an input sent whose updateId
         // was lost) is booked now, or the daily cap and the funded ceiling
-        // would never see it.
-        if (!sentUpdateId && dropped - bookedCC > 1e-10) {
+        // would never see it. An input whose send has an unknown outcome may
+        // still commit: it counts, as in withdraw.
+        const owed = Math.max(dropped - bookedCC, isOutcomeUnknownError(err) ? inputCC : 0);
+        if (!sentUpdateId && owed > 1e-10) {
           try {
-            await ledger.recordOutbound(dropped - bookedCC, Date.now());
+            await ledger.recordOutbound(owed, Date.now());
           } catch {
             // The agent's error matters more than the bookkeeping's.
           }
@@ -1789,6 +1806,9 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
       annotations: { title: "Tradecraft setup (locks funds)", readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     },
     async ({ pair, fund }) => serialize(async () => {
+      let ccOut = 0;
+      // The funding submitted and not yet committed, if any.
+      let leg: string | undefined;
       try {
         const w = await getWallet();
         const ctx = tcCtx(w);
@@ -1802,7 +1822,6 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
         }
         // POLICY: what leaves the spendable wallet. CC at face value; a token at
         // the venue's quoted CC value, exactly as `swap` gates a token input.
-        let ccOut = 0;
         for (const [sym, amt] of Object.entries(canonFund)) {
           const n = toNum(amt);
           if (!(n > 0)) return errText(`tradecraft_queued_setup: fund ${sym} must be a positive amount (got ${JSON.stringify(amt)})`);
@@ -1811,8 +1830,16 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
           assertSwapAllowed(policy, await ledger.read(Date.now()), { ccValue, inputIsCC: isCC });
           if (isCC) ccOut += n;
         }
-        const r = await tcSetup(ctx, pool, canonFund);
-        if (ccOut > 0) await ledger.recordOutbound(ccOut, Date.now());
+        // Booked as the CC leg commits, so a later leg that fails cannot leave it uncounted.
+        const r = await tcSetup(ctx, pool, canonFund, {
+          onFunding: (sym) => {
+            leg = sym;
+          },
+          onFunded: async (sym, amt) => {
+            leg = undefined;
+            if (sym === "CC") await ledger.recordOutbound(toNum(amt), Date.now());
+          },
+        });
         for (const [sym, amt] of Object.entries(canonFund)) {
           await recordOp({
             kind: "swap",
@@ -1827,6 +1854,14 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
         }
         return text(lines.join("\n"));
       } catch (err) {
+        // A CC leg whose outcome is unknown may still commit: it counts, as in withdraw.
+        if (leg === "CC" && isOutcomeUnknownError(err)) {
+          try {
+            await ledger.recordOutbound(ccOut, Date.now());
+          } catch {
+            // The agent's error matters more than the bookkeeping's.
+          }
+        }
         return toolError("tradecraft_queued_setup", err);
       }
     })

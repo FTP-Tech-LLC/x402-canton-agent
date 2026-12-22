@@ -1,5 +1,21 @@
 # @ftptech/canton-agent-wallet
 
+## 2.15.0
+
+### Minor Changes
+
+- Uses `@ftptech/x402-canton-client` 1.5.0: a 402 from another origin is not paid, and the paid request follows
+  a redirect only within its origin. `makePayingFetch` and `makePayingFetchForWallet` take `checkPaymentUrl`
+  and pass it to the client.
+- Uses `@ftptech/x402-canton-core` 1.10.1: before it signs a claim whose issuer it knows (every claim on MainNet)
+  or the withdrawal of an expired offer it sent, the wallet also checks what the transaction creates and
+  archives, and that a withdrawal returns exactly the offer's token and amount.
+- A 408 from a relay route that submits is an unknown outcome, like a 5xx: the submission may still commit, so
+  it is never read as a refusal.
+- `tcSetup` takes `{ onFunding, onFunded }`: each funding is reported before it is submitted and again once it
+  committed.
+- `executeSwap` takes `onInputSend`, called right before the input is sent.
+
 ## 2.14.0
 
 ### Minor Changes

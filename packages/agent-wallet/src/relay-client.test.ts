@@ -578,6 +578,18 @@ describe("RelayClient: an HTTP error on a submission", () => {
     );
   });
 
+  it("a 408 on execute is outcome-unknown: time ran out on the way, nothing says the ledger refused it", async () => {
+    captureFetch(() => new Response('{"error":"request timeout"}', { status: 408 }));
+    const c = new RelayClient({ relayUrl: "http://relay" });
+    const err = await c.submitExecute({}).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RelayHttpError);
+    expect((err as RelayHttpError).status).toBe(408);
+    expect(isOutcomeUnknownError(err)).toBe(true);
+    expect((err as Error).message).toMatch(/may still commit.*balance/);
+    const prepare = await c.submitPrepare({}).catch((e: unknown) => e);
+    expect(isOutcomeUnknownError(prepare)).toBe(false);
+  });
+
   it("a 4xx on execute stays a plain refusal", async () => {
     for (const status of [400, 409, 429]) {
       captureFetch(() => new Response(JSON.stringify({ error: "refused" }), { status }));

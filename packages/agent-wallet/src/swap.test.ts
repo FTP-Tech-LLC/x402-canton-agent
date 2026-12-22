@@ -17,7 +17,7 @@ import {
   CANTEX_CONNECT_PARTY,
   type SwapTicket,
 } from "./swap.js";
-import { RelayHttpError } from "./relay-client.js";
+import { RelayHttpError, isOutcomeUnknownError } from "./relay-client.js";
 import * as withdrawMod from "./withdraw.js";
 import * as txMod from "./tx.js";
 
@@ -870,6 +870,40 @@ describe("executeSwap waits for the output to land", () => {
     const r = await executeSwap({ amount: "5", ticket: buyTicket, wallet: WALLET, relay, hashBinding: {}, sleep: noSleep, claimAttempts: 3, claimIntervalMs: 1 });
     expect(r.delivered).toBe("0.5900000000");
     expect(r.timedOut).toBe(false);
+  });
+
+  it("an unknown outcome of the output preapproval comes before the send: the input was never sent", async () => {
+    const send = vi.spyOn(withdrawMod, "withdraw");
+    const made = vi
+      .spyOn(txMod, "selfProvisionRegistryPreapproval")
+      .mockRejectedValue(new RelayHttpError("relay POST /v1/wallet/preapproval/self/commit -> 503 {}", 503, {}, true));
+    const onInputSend = vi.fn();
+    const relay = mockRelay(["1.0000000000"], { hasPreapproval: false });
+    const err = await executeSwap({ amount: "60", ticket: { ...buyTicket, allowPoolOffer: true }, wallet: WALLET, relay, hashBinding: {}, waitForOutput: false, onInputSend })
+      .catch((e: unknown) => e);
+    expect(made).toHaveBeenCalledTimes(1);
+    expect(isOutcomeUnknownError(err)).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+    expect(onInputSend).not.toHaveBeenCalled();
+  });
+
+  it("onInputSend runs right before the input is sent", async () => {
+    const order: string[] = [];
+    vi.spyOn(withdrawMod, "withdraw").mockImplementation(async () => {
+      order.push("send");
+      return { updateId: "sent", amount: "5" } as never;
+    });
+    const r = await executeSwap({
+      amount: "5",
+      ticket: { ...buyTicket, allowPoolOffer: true },
+      wallet: WALLET,
+      relay: mockRelay(["1.0000000000"]),
+      hashBinding: {},
+      waitForOutput: false,
+      onInputSend: () => void order.push("input"),
+    });
+    expect(r.sentUpdateId).toBe("sent");
+    expect(order).toEqual(["input", "send"]);
   });
 });
 

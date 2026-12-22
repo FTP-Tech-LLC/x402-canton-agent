@@ -890,6 +890,9 @@ export interface ExecuteSwapOpts {
   /** The pool reader the routing used (tradecraftPoolCcStatus), so a CC input
    *  to Tradecraft reads its pool once per swap. Absent, one is made here. */
   poolCcStatus?: ((poolParty: string) => Promise<PoolCcStatus>) | undefined;
+  /** Called right before the input is sent. Nothing of the input left the
+   *  wallet before it, whatever failed. */
+  onInputSend?: (() => void) | undefined;
 }
 
 export interface SwapResult {
@@ -1263,6 +1266,7 @@ export async function executeSwap(opts: ExecuteSwapOpts): Promise<SwapResult> {
   // key. The ticket's pool party was derived from (or validated against, on the
   // endpoint path via assertTicketMatchesIntent) the CALLER's trusted amm_cid, so
   // it cannot have been redirected by an untrusted quote source.
+  opts.onInputSend?.();
   const sent = await withdraw({
     to: ticket.poolParty,
     amount: opts.amount,

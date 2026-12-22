@@ -1,6 +1,6 @@
 {
   "name": "@ftptech/x402-canton-client",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "Payer-side x402 client for Canton: a fetch wrapper that pays a 402 with a signed Canton transfer.",
   "license": "Apache-2.0",
   "author": "FTP team",
@@ -43,8 +43,8 @@
     "lint": "eslint src --max-warnings 0"
   },
   "dependencies": {
-    "@ftptech/x402-canton-core": "^1.10.0",
-    "@ftptech/x402-canton-ledger": "^0.6.7"
+    "@ftptech/x402-canton-core": "^1.10.1",
+    "@ftptech/x402-canton-ledger": "^0.6.8"
   },
   "publishConfig": {
     "access": "public"

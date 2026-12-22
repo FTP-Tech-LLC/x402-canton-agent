@@ -540,8 +540,18 @@ export interface TcSetupResult {
 
 /** Idempotent setup: the batcher, then an allocation for each pool instrument
  *  that has none — funded from `fund[symbol]` when given, empty otherwise. An
- *  existing allocation is kept, and topped up by `fund[symbol]` when given. */
-export async function tcSetup(ctx: TcContext, pool: TcPool, fund: Record<string, string> = {}): Promise<TcSetupResult> {
+ *  existing allocation is kept, and topped up by `fund[symbol]` when given.
+ *  `onFunding` hears of each funding before it is submitted, and `onFunded`
+ *  once it committed, before the next one starts. */
+export async function tcSetup(
+  ctx: TcContext,
+  pool: TcPool,
+  fund: Record<string, string> = {},
+  hooks: {
+    onFunding?: (symbol: string) => void;
+    onFunded?: (symbol: string, amount: string) => Promise<void> | void;
+  } = {}
+): Promise<TcSetupResult> {
   for (const s of Object.keys(fund)) {
     if (!pool.instruments[s]) throw new Error(`tradecraft: ${s} is not an instrument of ${pool.ammId}`);
   }
@@ -559,14 +569,18 @@ export async function tcSetup(ctx: TcContext, pool: TcPool, fund: Record<string,
     if (have) {
       const add = fund[sym];
       if (add !== undefined) {
+        hooks.onFunding?.(sym);
         const funded = await topUpWithRetry(ctx, pool, sym, have, add);
+        await hooks.onFunded?.(sym, add);
         allocations[sym] = { created: false, toppedUp: true, funding: fromAtoms(toAtoms(funded.funding) + toAtoms(add)) };
       } else {
         allocations[sym] = { created: false, funding: have.funding };
       }
       continue;
     }
+    if (fund[sym] !== undefined) hooks.onFunding?.(sym);
     await createAllocation(ctx, pool, sym, fund[sym]);
+    if (fund[sym] !== undefined) await hooks.onFunded?.(sym, fund[sym]);
     allocations[sym] = { created: true, funding: fund[sym] ?? "0" };
   }
   return {
