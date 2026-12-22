@@ -4,9 +4,9 @@ Pay x402 endpoints on Canton from a script, a backend or an AI agent. The code o
 
 | Package | Version | What |
 | --- | --- | --- |
-| [`@ftptech/canton-agent-wallet`](packages/agent-wallet/README.md) | 2.4.0 | Self-custody wallet: CLI and `makePayingFetch` |
-| [`@ftptech/canton-x402-mcp`](packages/mcp/README.md) | 2.3.0 | The wallet as a local MCP server, with a spend policy |
-| [`@ftptech/x402-canton-client`](packages/client/README.md) | 1.2.2 | `fetch` wrapper for your own signer |
+| [`@ftptech/canton-agent-wallet`](packages/agent-wallet/README.md) | 2.15.0 | Self-custody wallet: CLI and `makePayingFetch` |
+| [`@ftptech/canton-x402-mcp`](packages/mcp/README.md) | 2.12.0 | The wallet as a local MCP server, with a spend policy |
+| [`@ftptech/x402-canton-client`](packages/client/README.md) | 1.5.0 | `fetch` wrapper for your own signer |
 
 ## Quickstart
 

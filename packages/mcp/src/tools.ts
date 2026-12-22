@@ -19,6 +19,7 @@ import {
   isOutcomeUnknownError,
   executeSwap,
   checkCantexCcPreapproval,
+  tradecraftPoolCcStatus,
   resolveSwapIntent,
   resolveSwapTicket,
   swapFloorNotes,
@@ -41,7 +42,8 @@ import {
   type TcContext,
   type AgentWallet,
   type BalanceResult,
-  type RelayClient,
+  type PendingResult,
+  RelayClient,
 } from "@ftptech/canton-agent-wallet";
 import type { SpendPolicy } from "./config.js";
 import {
@@ -64,7 +66,7 @@ import type { CatalogCache, InstrumentSymbols } from "./catalog.js";
 import { formatCatalog } from "./catalog-format.js";
 import { GUIDE } from "./guide.js";
 import { formatHistory, HISTORY_MAX, type HistoryRow } from "./history.js";
-import { fetchPoolRows, formatPools, quoteSwap, timedQuoteDeps, venueReason } from "./swap-quote.js";
+import { fetchPoolRows, formatPools, quoteSwap, timedQuoteDeps, venueReason, QUOTE_DEADLINE_MS } from "./swap-quote.js";
 import { atomicToDecimalCC, decimalToAtomicCC, sumLedgerDecimals } from "@ftptech/x402-canton-core";
 
 /** How much of a paid response body `pay` returns unless asked for more. */
@@ -99,6 +101,8 @@ export interface PayingFetchOpts {
   maxPaymentValueByInstrument?: Readonly<Record<string, string>>;
   /** Called for every transfer the signer signs. */
   onSigned?: (signed: { instrument: string; amount: string }) => void;
+  /** Checks a URL a payment would go to (see the client's `checkPaymentUrl`). */
+  checkPaymentUrl?: (url: string) => void | Promise<void>;
   /** `0` means this call builds its payment once, with no retry of building it
    *  (pay asks for it whenever max_cc is set, and for USDCx). A signed payment
    *  is never paid again on a 402 whatever this is.
@@ -163,6 +167,16 @@ export interface WalletToolDeps {
   /** The wallets' network, for swap_quote's Cantex quote (Cantex names CC by
    *  its DSO). swap_quote creates no wallet, so it cannot read it from one. */
   network?: string | undefined;
+  /** The relay, for swap_quote's read of a Tradecraft pool's CC preapproval:
+   *  a public read that needs no wallet. */
+  relayUrl?: string | undefined;
+  /** Asked about each pending row when claim (and swap's claims) reach it: an
+   *  answer other than `false` leaves the row for the service to accept or
+   *  return. get_balance asks it about up to 20 claimable rows, one at a
+   *  time, and begins none once 2 s have passed since the first (the one in
+   *  flight runs to its end), so its hint counts only what claim takes.
+   *  Absent: claim, swap and get_balance call and answer as they always did. */
+  claimSkip?: ((p: PendingResult["pending"][number]) => Promise<boolean>) | undefined;
 }
 
 const text = (s: string) => ({ content: [{ type: "text" as const, text: s }] });
@@ -172,6 +186,14 @@ const errText = (s: string) => ({
 });
 
 type ToolResult = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
+
+/** The offers claimSkip leaves, in the words of both claim and get_balance. */
+const leftForService = (n: number): string => `${n} offer(s) left for the service to accept or return`;
+/** get_balance asks claimSkip about this many claimable rows at most; the rest count as waiting, as without it. */
+const BALANCE_SKIP_ASKS = 20;
+/** get_balance asks no more rows this long after it began to ask (a check in flight ends), by performance.now(), which a
+ *  wall-clock step does not move; the rest count as waiting. */
+const BALANCE_SKIP_MS = 2_000;
 
 const toNum = (cc: string): number => {
   const n = Number(cc);
@@ -188,6 +210,108 @@ function toolError(where: string, err: unknown): ReturnType<typeof errText> {
       ? ` (${err.cause.message})`
       : "";
   return errText(`${where} failed: ${msg}${cause}`);
+}
+
+async function recordOperation(ledger: PolicyLedgerStore, op: OperationRecord): Promise<void> {
+  try {
+    await ledger.recordOperation?.(op, Date.now());
+  } catch {
+    // History is for the owner; it never fails the move it describes.
+  }
+}
+
+/** A swap venue's own party: a plain send there is not a swap and can lose
+ *  what it would buy (the venue delivers only to a wallet set up for it). */
+const isSwapVenue = (party: string): boolean =>
+  party.startsWith("tc-swp_") || party === CANTEX_CONNECT_PARTY;
+
+/** The transfer meta key a withdrawal's memo goes under: the reason an
+ *  exchange reads as the deposit tag. */
+const WITHDRAW_MEMO_META_KEY = "splice.lfdecentralizedtrust.org/reason";
+
+type WithdrawSent = { sent: { to: string; amount: string; updateId: string; landed: boolean | null } };
+
+/**
+ * Send Canton Coin to `to` in the wallet's money-move slot (deps.serialize):
+ * the withdraw tool's own body, which the tool calls. The swap-venue refusal,
+ * the policy gate, the booking and history row of the send, and the booking of
+ * a send whose outcome is unknown all happen here; a refusal or failure comes
+ * back as the tool's error text. A memo goes into the transfer meta as the
+ * reason an exchange reads. A blank amount sends the whole balance (refused
+ * under a per-tx cap), as the tool does without one, so a caller that means a
+ * fixed amount must refuse a blank one itself.
+ *
+ * It takes the slot itself: call it outside deps.serialize, never inside (the
+ * queue would wait for itself). What deps.serialize throws is thrown.
+ */
+export async function withdrawCC(
+  deps: WalletToolDeps,
+  a: { to: string; amount: string; memo?: string | undefined; signal?: AbortSignal | undefined }
+): Promise<WithdrawSent | { error: string }> {
+  const serialize = deps.serialize ?? (<T,>(fn: () => Promise<T>): Promise<T> => fn());
+  const step = await serialize(() => withdrawInSlot(deps, a));
+  return "sent" in step ? step : { error: step.content.map((c) => c.text).join("\n") };
+}
+
+async function withdrawInSlot(
+  deps: WalletToolDeps,
+  {
+    to,
+    amount,
+    memo,
+    signal,
+  }: { to: string; amount?: string | undefined; memo?: string | undefined; signal?: AbortSignal | undefined }
+): Promise<ToolResult | WithdrawSent> {
+  const { getWallet, relayFor, apiKey, policy, ledger } = deps;
+  // As in pay: a queued call whose client stopped waiting sends nothing.
+  if (signal?.aborted) {
+    return errText("withdraw cancelled before sending: the client stopped waiting; nothing was sent. Call get_balance.");
+  }
+  if (isSwapVenue(to.trim())) {
+    return errText(
+      "withdraw refused: that is a swap venue. Use swap: it sets up the delivery of what you buy, and a plain send to a venue can lose it. Nothing was sent."
+    );
+  }
+  // Outside the try: a send whose outcome is unknown still counts against the caps.
+  let effective: number | undefined;
+  try {
+    const w = await getWallet();
+    // Resolve the effective amount up front so caps apply to the REAL number.
+    let sweep: string | undefined;
+    if (amount && amount.trim()) {
+      effective = toNum(amount);
+    } else if (policy.maxPerTx !== undefined) {
+      return errText(
+        "withdraw blocked: a per-tx cap is set, so an explicit amount is required (refusing a full-balance sweep)."
+      );
+    } else {
+      sweep = (await relayFor(w).balance(w.party)).cc;
+      effective = toNum(sweep);
+    }
+    assertWithdrawAllowed(policy, (await ledger.read(Date.now())), effective, to);
+    const wopts: { to: string; amount?: string; apiKey?: string; meta?: Record<string, string> } = { to };
+    // A sweep sends the balance read above, so the amount the caps checked,
+    // the amount sent and the amount booked are one number.
+    const amt = amount?.trim() || sweep;
+    if (amt) wopts.amount = amt;
+    if (apiKey) wopts.apiKey = apiKey;
+    if (memo !== undefined) wopts.meta = { [WITHDRAW_MEMO_META_KEY]: memo };
+    const r = await withdraw({ ...wopts, wallet: w, relay: relayFor(w) });
+    await ledger.recordOutbound(toNum(r.amount), Date.now());
+    await recordOperation(ledger, { kind: "withdraw", amountCC: toNum(r.amount), detail: `to ${to}`, updateId: r.updateId, ok: true });
+    return { sent: { to, amount: r.amount, updateId: r.updateId, landed: r.landed } };
+  } catch (err) {
+    // The send went out and its result was lost: it may have left the
+    // wallet, so the daily cap and the funded ceiling count it, as swap does.
+    if (effective !== undefined && isOutcomeUnknownError(err)) {
+      try {
+        await ledger.recordOutbound(effective, Date.now());
+      } catch {
+        // The agent's error matters more than the bookkeeping's.
+      }
+    }
+    return toolError("withdraw", err);
+  }
 }
 
 /** The swap endpoint's live ticket fee, in CC. Only for checking a swap is
@@ -346,15 +470,10 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
     instrumentSymbols,
     history,
     feedback,
+    claimSkip,
   } = deps;
   const serialize = deps.serialize ?? (<T,>(fn: () => Promise<T>): Promise<T> => fn());
-  const recordOp = async (op: OperationRecord): Promise<void> => {
-    try {
-      await ledger.recordOperation?.(op, Date.now());
-    } catch {
-      // History is for the owner; it never fails the move it describes.
-    }
-  };
+  const recordOp = (op: OperationRecord): Promise<void> => recordOperation(ledger, op);
 
   /** The lines under get_balance's first line (newTools only). Each read stands
    *  on its own: one failing never hides the others or the balance. */
@@ -435,12 +554,33 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
           const { pending } = await relayFor(w).pending(w.party);
           const trustedDso = resolveTrustedDsoParty(process.env, w.network);
           const now = Date.now();
-          const live = pending.filter(
+          const claimable = pending.filter(
             (p) => classifyPending(p, trustedDso, now).kind === "claimable"
-          ).length;
+          );
+          // With claimSkip (the hosted service), the rows claim would leave are
+          // told apart, in claim's words. Asked one at a time: 20 at most, and
+          // none once 2 s have passed since the first ask, by a clock that never
+          // steps back (the check in flight runs to its end); a check that fails
+          // leaves its row, as in claim.
+          let left = 0;
+          if (claimSkip !== undefined) {
+            const asking = performance.now();
+            for (const p of claimable.slice(0, BALANCE_SKIP_ASKS)) {
+              if (performance.now() - asking >= BALANCE_SKIP_MS) break;
+              let takes = false;
+              try {
+                takes = (await claimSkip(p)) === false;
+              } catch {
+                // Left, as claimAll counts a throw.
+              }
+              if (!takes) left += 1;
+            }
+          }
+          const live = claimable.length - left;
           if (live > 0) {
             incoming = `; ${live} incoming transfer${live === 1 ? "" : "s"} waiting — call \`claim\` to accept`;
           }
+          if (left > 0) incoming += `; ${leftForService(left)}`;
         } catch {
           /* best-effort: the balance above stands on its own */
         }
@@ -582,6 +722,15 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
             intent,
             amount,
             dsoParty: resolveTrustedDsoParty(process.env, deps.network),
+            // As swap reads it; without a relay the pool counts as unreadable.
+            ...(deps.relayUrl && deps.network
+              ? {
+                  poolCcStatus: tradecraftPoolCcStatus(
+                    new RelayClient({ relayUrl: deps.relayUrl, apiKey: deps.apiKey, timeoutMs: QUOTE_DEADLINE_MS }),
+                    { network: deps.network }
+                  ),
+                }
+              : {}),
             signal: extra.signal,
             // swap's own gate, on the figure swap would check: the amount for a
             // CC input, the venue's quote for token -> CC, none for token -> token.
@@ -651,7 +800,8 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
     async () => serialize(async () => {
       try {
         const w = await getWallet();
-        const r = await claimAll(relayFor(w), w);
+        const r =
+          claimSkip !== undefined ? await claimAll(relayFor(w), w, { skip: claimSkip }) : await claimAll(relayFor(w), w);
         // Then take back what this wallet SENT that the receiver never took and
         // can no longer take: until withdrawn, such an offer keeps its input
         // locked. The claims above stand whatever happens here.
@@ -705,6 +855,7 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
           r.skippedUntrusted.length
             ? `${r.skippedUntrusted.length} offer(s) of an untrusted-registrar token skipped (${[...new Set(r.skippedUntrusted.map((s) => s.admin))].join(", ")})`
             : "",
+          claimSkip !== undefined && r.skippedByCaller > 0 ? leftForService(r.skippedByCaller) : "",
           r.failed.length
             ? `${r.failed.length} failed: ${r.failed.map((f) => `${f.cid.slice(0, 12)}… ${f.error}`).join("; ")}`
             : "",
@@ -952,11 +1103,15 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
         // is read only here, so every other wallet is untouched when it is down.
         // The request may not be redirected, so the URL that gets paid is the
         // URL that was checked; the init reaches the probe and the paid request
-        // alike. D's gatePolicy keeps allowDomains and payScope; for USDCx it
-        // only drops the CC day and the funded ceiling.
+        // alike. Any other wallet pays only within the origin of `url` (the
+        // client's rule), at URLs that pass these same checks. D's gatePolicy
+        // keeps allowDomains and payScope; for USDCx it only drops the CC day and
+        // the funded ceiling.
         const catalogOnly = isCatalogOnly(gatePolicy);
-        assertPayAllowed(gatePolicy, led, url, catalogOnly ? await readCatalog() : undefined);
+        const catalog = catalogOnly ? await readCatalog() : undefined;
+        assertPayAllowed(gatePolicy, led, url, catalog);
         assertNotRelay(url, w.relayUrl);
+        const relayUrl = w.relayUrl;
         if (asset === "USDCx") {
           usdcxCeiling = assertUsdcxPayAllowed(policy, led);
           assetOpts = {
@@ -1027,6 +1182,10 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
             if (signed.instrument === USDCX_INSTRUMENT_KEY) signedU += toNum(signed.amount);
             else if (signed.instrument.endsWith("|Amulet")) signedCC += toNum(signed.amount);
           },
+          checkPaymentUrl: (u) => {
+            assertPayAllowed(gatePolicy, led, u, catalog);
+            assertNotRelay(u, relayUrl);
+          },
           ...assetOpts,
         });
         let res;
@@ -1051,7 +1210,7 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
           ...(usdcxCeiling === undefined
             ? { amountCC: spent }
             : { asset: "USDCx", amount: spentU, ...(spent > 0 ? { amountCC: spent } : {}) }),
-          detail: `${new URL(url).host} (HTTP ${res.status})`,
+          detail: `${new URL(res.url || url).host} (HTTP ${res.status})`,
           updateId,
           ok: res.ok,
         });
@@ -1207,11 +1366,6 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
     );
   };
 
-  /** A swap venue's own party: a plain send there is not a swap and can lose
-   *  what it would buy (the venue delivers only to a wallet set up for it). */
-  const isSwapVenue = (party: string): boolean =>
-    party.startsWith("tc-swp_") || party === CANTEX_CONNECT_PARTY;
-
   server.registerTool(
     "withdraw",
     {
@@ -1224,56 +1378,11 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
       },
       annotations: { title: "Withdraw (moves funds OUT)", readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     },
-    async ({ to, amount }, extra) => afterWithdraw(await serialize(async () => {
-      // As in pay: a queued call whose client stopped waiting sends nothing.
-      if (extra.signal.aborted) {
-        return errText("withdraw cancelled before sending: the client stopped waiting; nothing was sent. Call get_balance.");
-      }
-      if (isSwapVenue(to.trim())) {
-        return errText(
-          "withdraw refused: that is a swap venue. Use swap: it sets up the delivery of what you buy, and a plain send to a venue can lose it. Nothing was sent."
-        );
-      }
-      // Outside the try: a send whose outcome is unknown still counts against the caps.
-      let effective: number | undefined;
-      try {
-        const w = await getWallet();
-        // Resolve the effective amount up front so caps apply to the REAL number.
-        let sweep: string | undefined;
-        if (amount && amount.trim()) {
-          effective = toNum(amount);
-        } else if (policy.maxPerTx !== undefined) {
-          return errText(
-            "withdraw blocked: a per-tx cap is set, so an explicit amount is required (refusing a full-balance sweep)."
-          );
-        } else {
-          sweep = (await relayFor(w).balance(w.party)).cc;
-          effective = toNum(sweep);
-        }
-        assertWithdrawAllowed(policy, (await ledger.read(Date.now())), effective, to);
-        const wopts: { to: string; amount?: string; apiKey?: string } = { to };
-        // A sweep sends the balance read above, so the amount the caps checked,
-        // the amount sent and the amount booked are one number.
-        const amt = amount?.trim() || sweep;
-        if (amt) wopts.amount = amt;
-        if (apiKey) wopts.apiKey = apiKey;
-        const r = await withdraw({ ...wopts, wallet: w, relay: relayFor(w) });
-        await ledger.recordOutbound(toNum(r.amount), Date.now());
-        await recordOp({ kind: "withdraw", amountCC: toNum(r.amount), detail: `to ${to}`, updateId: r.updateId, ok: true });
-        return { sent: { to, amount: r.amount, updateId: r.updateId, landed: r.landed } };
-      } catch (err) {
-        // The send went out and its result was lost: it may have left the
-        // wallet, so the daily cap and the funded ceiling count it, as swap does.
-        if (effective !== undefined && isOutcomeUnknownError(err)) {
-          try {
-            await ledger.recordOutbound(effective, Date.now());
-          } catch {
-            // The agent's error matters more than the bookkeeping's.
-          }
-        }
-        return toolError("withdraw", err);
-      }
-    }))
+    async ({ to, amount }, extra) => {
+      // No amount is the sweep, as a blank one is.
+      const r = await withdrawCC(deps, { to, amount: amount ?? "", signal: extra.signal });
+      return afterWithdraw("sent" in r ? r : errText(r.error));
+    }
   );
 
   server.registerTool(
@@ -1297,7 +1406,7 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
           .enum(["cantex", "tradecraft", "auto"])
           .optional()
           .describe(
-            "Venue. Default: cantex for a CC input, tradecraft for a token input; auto compares free quotes from both. When NOT named, a CC input under 50 CC or a Cantex quote failure routes to tradecraft. Named explicitly, those are errors instead."
+            "Venue. Default: cantex for a CC input, tradecraft for a token input; auto compares free quotes from both. A CC input goes to a Tradecraft pool without a CC preapproval only when tradecraft is named: there it waits as a slow offer, up to about 10 minutes, or the CC comes back. Unnamed, a CC input under 50 CC or a failed Cantex quote goes to tradecraft only if its pool has one, else swap refuses before the CC is sent. Named cantex: under 50 CC or a failed quote is an error."
           ),
         slippage: z
           .number()
@@ -1334,6 +1443,8 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
       let sentUpdateId: string | undefined;
       // CC this call has written to the spend ledger: the fee, then the input.
       let bookedCC = 0;
+      // The CC input, once executeSwap is about to send it.
+      let inputCC = 0;
       // The router's advisory lines, kept for the error text too: a refusal
       // after "routing to Tradecraft" makes sense only with that line.
       const routeNotes: string[] = [];
@@ -1445,6 +1556,8 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
             : SWAP_MAX_FEE_CC;
         const swapMerchant = process.env.CANTON_AGENT_SWAP_MERCHANT;
         const wallet = w;
+        // One read of a Tradecraft pool's CC preapproval, for the routing and the send.
+        const poolCcStatus = tradecraftPoolCcStatus(relayFor(wallet), wallet);
         const { ticket, notes } = await resolveSwapTicket({
           intent,
           amount,
@@ -1458,6 +1571,7 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
           checkCcPreapproval: async () => {
             await checkCantexCcPreapproval(relayFor(wallet), wallet);
           },
+          poolCcStatus,
           payingFetch: () =>
             payingFetchFor(wallet, {
               maxPaymentValue: feeCap,
@@ -1490,6 +1604,11 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
           waitForOutput: waiting,
           wallet: w,
           relay: relayFor(w),
+          poolCcStatus,
+          ...(claimSkip !== undefined ? { claimSkip } : {}),
+          onInputSend: () => {
+            if (inputIsCC) inputCC = amountNum;
+          },
         });
         sentUpdateId = sr.sentUpdateId;
         // A Cantex sale for CC first creates the wallet's CC preapproval, which
@@ -1617,10 +1736,12 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
         // What left the wallet in this call and is not in the spend ledger yet
         // (a fee paid before the ticket failed, an input sent whose updateId
         // was lost) is booked now, or the daily cap and the funded ceiling
-        // would never see it.
-        if (!sentUpdateId && dropped - bookedCC > 1e-10) {
+        // would never see it. An input whose send has an unknown outcome may
+        // still commit: it counts, as in withdraw.
+        const owed = Math.max(dropped - bookedCC, isOutcomeUnknownError(err) ? inputCC : 0);
+        if (!sentUpdateId && owed > 1e-10) {
           try {
-            await ledger.recordOutbound(dropped - bookedCC, Date.now());
+            await ledger.recordOutbound(owed, Date.now());
           } catch {
             // The agent's error matters more than the bookkeeping's.
           }
@@ -1685,6 +1806,9 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
       annotations: { title: "Tradecraft setup (locks funds)", readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     },
     async ({ pair, fund }) => serialize(async () => {
+      let ccOut = 0;
+      // The funding submitted and not yet committed, if any.
+      let leg: string | undefined;
       try {
         const w = await getWallet();
         const ctx = tcCtx(w);
@@ -1698,7 +1822,6 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
         }
         // POLICY: what leaves the spendable wallet. CC at face value; a token at
         // the venue's quoted CC value, exactly as `swap` gates a token input.
-        let ccOut = 0;
         for (const [sym, amt] of Object.entries(canonFund)) {
           const n = toNum(amt);
           if (!(n > 0)) return errText(`tradecraft_queued_setup: fund ${sym} must be a positive amount (got ${JSON.stringify(amt)})`);
@@ -1707,8 +1830,16 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
           assertSwapAllowed(policy, await ledger.read(Date.now()), { ccValue, inputIsCC: isCC });
           if (isCC) ccOut += n;
         }
-        const r = await tcSetup(ctx, pool, canonFund);
-        if (ccOut > 0) await ledger.recordOutbound(ccOut, Date.now());
+        // Booked as the CC leg commits, so a later leg that fails cannot leave it uncounted.
+        const r = await tcSetup(ctx, pool, canonFund, {
+          onFunding: (sym) => {
+            leg = sym;
+          },
+          onFunded: async (sym, amt) => {
+            leg = undefined;
+            if (sym === "CC") await ledger.recordOutbound(toNum(amt), Date.now());
+          },
+        });
         for (const [sym, amt] of Object.entries(canonFund)) {
           await recordOp({
             kind: "swap",
@@ -1723,6 +1854,14 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
         }
         return text(lines.join("\n"));
       } catch (err) {
+        // A CC leg whose outcome is unknown may still commit: it counts, as in withdraw.
+        if (leg === "CC" && isOutcomeUnknownError(err)) {
+          try {
+            await ledger.recordOutbound(ccOut, Date.now());
+          } catch {
+            // The agent's error matters more than the bookkeeping's.
+          }
+        }
         return toolError("tradecraft_queued_setup", err);
       }
     })

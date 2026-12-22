@@ -17,8 +17,17 @@ const home = mkdtempSync(join(tmpdir(), "cli-pending-"));
 afterAll(() => rmSync(home, { recursive: true, force: true }));
 
 describe.skipIf(!existsSync(CLI))("canton-agent-wallet create that ends pending", () => {
-  it("prints one plain line with the key path, exits 1; the next command finishes the onboarding", async () => {
+  it.each([
+    ["a failed finalize", 500, { error: "SECRET-RAW-BODY" }],
+    [
+      "a relay pausing new wallets for a topology freeze",
+      503,
+      { error: "onboarding_paused", message: "new wallets are paused until 2026-12-12T15:00:00Z for a Canton network upgrade; retry after that time" },
+    ],
+  ] as const)("%s: prints one plain line with the key path, exits 1; the next command finishes the onboarding", async (_case, failStatus, failBody) => {
+    rmSync(join(home, "wallet.json"), { force: true });
     let finalizeOk = false;
+    let finalizeCalls = 0;
     let party = "";
     const server = createServer((req, res) => {
       let body = "";
@@ -39,7 +48,8 @@ describe.skipIf(!existsSync(CLI))("canton-agent-wallet create that ends pending"
           });
         }
         if (req.url?.startsWith("/v1/wallet/onboard/finalize")) {
-          return finalizeOk ? send(200, { party }) : send(500, { error: "SECRET-RAW-BODY" });
+          finalizeCalls++;
+          return finalizeOk ? send(200, { party }) : send(failStatus, failBody);
         }
         if (req.url?.startsWith("/v1/wallet/onboard/status")) return send(200, { party, active: false });
         if (req.url?.startsWith("/supported")) return send(200, { kinds: [{ network: "canton:mainnet" }] });
@@ -66,6 +76,8 @@ describe.skipIf(!existsSync(CLI))("canton-agent-wallet create that ends pending"
       expect(first.stderr).toContain(join(home, "wallet.json"));
       expect(first.stderr).toMatch(/Run any canton-agent-wallet command later/);
       expect(first.stderr).not.toContain("SECRET-RAW-BODY");
+      // one finalize: neither answer is retried in a loop
+      expect(finalizeCalls).toBe(1);
       const saved = JSON.parse(readFileSync(join(home, "wallet.json"), "utf8")) as { privateKeyPkcs8Pem: string; pendingOnboarding?: unknown };
       expect(saved.privateKeyPkcs8Pem).toContain("PRIVATE KEY");
       expect(saved.pendingOnboarding).toBeDefined();

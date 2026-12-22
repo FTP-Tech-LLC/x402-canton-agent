@@ -23,6 +23,7 @@ import {
   tcFills,
   formatTcFills,
   withdrawalPackageId,
+  venueTemplateId,
   isContractContention,
   type TcContext,
   type TcPool,
@@ -171,6 +172,10 @@ describe("tcOrders", () => {
     const cmd = (relay.submitPrepare.mock.calls[0] as unknown as [{ commands: Array<{ ExerciseCommand: { contractId: string; choice: string } }> }])[0].commands[0]!;
     expect(cmd.ExerciseCommand.contractId).toBe(BATCHER_CID);
     expect(cmd.ExerciseCommand.choice).toBe("SwapOrderBatcher_CreateOrdersV2");
+    // The batcher was created in 97571dd8; the choice runs in the newest trusted package.
+    expect((cmd.ExerciseCommand as unknown as { templateId: string }).templateId).toBe(
+      "7026c42d3a1005fdc04faca4eaa4b2bf5ed280dcf59bf3dc208e3834659f126a:TC.V4.OrderBatch:SwapOrderBatcher"
+    );
     expect(relay.submitExecute).toHaveBeenCalledTimes(1);
   });
 
@@ -260,7 +265,7 @@ describe("tcWithdraw", () => {
     expect(await tcWithdraw(ctxWith(relay), POOL, "CC")).toBe("u-1");
     const call = relay.submitPrepare.mock.calls[0] as unknown as [{ commands: Array<{ CreateCommand: { templateId: string } }> }];
     expect(call[0].commands[0]!.CreateCommand.templateId).toBe(
-      "734126bf069cd4632ee25264ad7e42307a2cd60d9d210ef4e418262fd7479371:TC.V4.Settle.WithdrawalRequest:SettlementWithdrawalRequest"
+      "7026c42d3a1005fdc04faca4eaa4b2bf5ed280dcf59bf3dc208e3834659f126a:TC.V4.Settle.WithdrawalRequest:SettlementWithdrawalRequest"
     );
   });
 
@@ -304,6 +309,8 @@ describe("tcCancel", () => {
   it("cancels the pending order: verified, hash-bound, executed", async () => {
     const relay = fakeRelay({ orders: [openOrder] }, fixture("mainnet-tc-cancel-order.b64"));
     expect(await tcCancel(ctxWith(relay), POOL)).toEqual([{ orderCid: ORDER, updateId: "u-1" }]);
+    const cmd = (relay.submitPrepare.mock.calls[0] as unknown as [{ commands: Array<{ ExerciseCommand: { templateId: string } }> }])[0].commands[0]!;
+    expect(cmd.ExerciseCommand.templateId).toBe("7026c42d3a1005fdc04faca4eaa4b2bf5ed280dcf59bf3dc208e3834659f126a:TC.V4.SwapOrderV2:SwapOrder");
   });
 
   it("reports an order the venue already settled as gone, not as a failure", async () => {
@@ -397,6 +404,45 @@ describe("tcSetup / tcStatus", () => {
       expect(slept).toEqual([5_000]);
       expect(r.allocations.CC!.toppedUp).toBe(true);
       expect(relay.submitExecute).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports each funding before it is submitted and once it committed, so a later leg's failure hides neither", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(Number(1792248875467357n / 1000n) + 5_000));
+    try {
+      const USDCX_POOL: TcPool = {
+        ...POOL,
+        ammId: "TC CC/USDCx LP",
+        instruments: { CC: { admin: DSO, id: "Amulet" }, USDCx: { admin: "usdcx::1220", id: "USDCx" } },
+      };
+      const ccAlloc = {
+        ...allocRow("Amulet", DSO, null),
+        contractId:
+          "0066384937ba8b874e35c0e37a6de851dce8cd84ea07452ba834a59201a4cb4f9dca1212202090ed4333ef37961013357e13e0bcdc5e3f9699c5fd9db46fa8cd1a2a79f9ac",
+      };
+      (ccAlloc.interfaceViews[0]!.viewValue.allocation.meta as { values: Record<string, string> }).values["tradecraft.fi/amm-id"] =
+        "TC CC/USDCx LP";
+      const usdcxAlloc = allocRow("USDCx", "usdcx::1220", null);
+      (usdcxAlloc.interfaceViews[0]!.viewValue.allocation.meta as { values: Record<string, string> }).values["tradecraft.fi/amm-id"] =
+        "TC CC/USDCx LP";
+      // Every prepare answers the CC top-up, so the USDCx leg after it is refused before signing.
+      const relay = fakeRelay({ batcher: true, allocs: [ccAlloc, usdcxAlloc] }, fixture("mainnet-tc-fund-cc.b64"));
+      relay.holdings.mockResolvedValue({ party: AGENT, complete: true, instruments: [{ admin: DSO, id: "Amulet", total: "20", holdings: [{ cid: "h1", amount: "20.0000000000", locked: false }] }] });
+      const factory = { factoryId: "00f", choiceContextData: { values: {} }, disclosedContracts: [] };
+      relay.resolveAllocationFactory.mockResolvedValue(factory);
+      (relay as unknown as { resolveSettlementFactory: unknown }).resolveSettlementFactory = vi.fn(async () => factory);
+      const events: string[] = [];
+      await expect(
+        tcSetup(ctxWith(relay), USDCX_POOL, { CC: "6", USDCx: "1" }, {
+          onFunding: (sym) => void events.push(`funding ${sym}`),
+          onFunded: (sym, amount) => void events.push(`funded ${sym} ${amount}`),
+        })
+      ).rejects.toThrow(/refusing to sign/);
+      expect(relay.submitExecute).toHaveBeenCalledTimes(1);
+      expect(events).toEqual(["funding CC", "funded CC 6", "funding USDCx"]);
     } finally {
       vi.useRealTimers();
     }
@@ -709,6 +755,18 @@ describe("tcFills", () => {
     expect(lines).toContain(`order o-wait: sell 6.0000000000 CC: filled (${T(11)}, update u11); no settlement found in what was read`);
     expect(lines).toContain("withdrawal requests: this relay does not read them");
     expect(lines[lines.length - 1]).toMatch(/^filled, awaiting settlement: unknown \(the history is longer than one read/);
+  });
+});
+
+describe("venueTemplateId", () => {
+  const trusted = ["cc7b9c85", "97571dd8"];
+  it("runs an old contract's choice in the venue's live trusted package", () => {
+    const pool = { ammRules: { ...POOL.ammRules, templateId: "cc7b9c85:Obsidian.CantonSwap.V3:AMMRules" } };
+    expect(venueTemplateId(pool, trusted, "97571dd8:TC.V4.OrderBatch:SwapOrderBatcher")).toBe("cc7b9c85:TC.V4.OrderBatch:SwapOrderBatcher");
+  });
+  it("never takes an untrusted package from the venue", () => {
+    const pool = { ammRules: { ...POOL.ammRules, templateId: "evil:Obsidian.CantonSwap.V3:AMMRules" } };
+    expect(venueTemplateId(pool, trusted, "97571dd8:TC.V4.SwapOrderV2:SwapOrder")).toBe("cc7b9c85:TC.V4.SwapOrderV2:SwapOrder");
   });
 });
 

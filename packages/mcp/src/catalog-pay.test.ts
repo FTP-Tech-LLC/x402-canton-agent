@@ -8,7 +8,7 @@ import { KNOWN_INSTRUMENTS } from "@ftptech/canton-agent-wallet";
 import type * as AgentWalletModule from "@ftptech/canton-agent-wallet";
 import type { CatalogCache, CatalogEntry } from "./catalog.js";
 import type { SpendPolicy } from "./config.js";
-import type { WalletToolDeps } from "./tools.js";
+import type { PayingFetchOpts, WalletToolDeps } from "./tools.js";
 
 const swaps = { executed: 0 };
 
@@ -197,8 +197,8 @@ describe("pay for a wallet that pays only catalogue services", () => {
 
     // What the real paying fetch does before it signs: a plain fetch with the
     // tool's init (agent-wallet's probe, then the client's request). The
-    // catalogued https address is served by `listed`; every 402 seen here is a
-    // payment the real fetch would sign.
+    // catalogued https address is served by `listed`; every 402 seen here
+    // reached the paying fetch.
     const viaLocal = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const r = await fetch(String(input).replace("https://api.example.com", listedOrigin), init);
       if (r.status === 402) charged += 1;
@@ -213,11 +213,45 @@ describe("pay for a wallet that pays only catalogue services", () => {
       expect(charged).toBe(0);
     });
 
-    it("is followed for a wallet without the catalogue rule, as today", async () => {
+    it("is followed for a wallet without the catalogue rule; the client then refuses another origin's 402", async () => {
       charged = 0;
       const r = await call("pay", { url: ENTRY }, anyUser, undefined, viaLocal as typeof fetch);
       expect(r.text).toMatch(/^HTTP 402;/);
       expect(charged).toBe(1);
+    });
+  });
+
+  describe("the URL checks pay hands the paying fetch", () => {
+    /** The checkPaymentUrl one pay call handed the paying fetch. */
+    const checksFor = async (policy: SpendPolicy, url: string, catalog?: CatalogCache) => {
+      let opts: PayingFetchOpts | undefined;
+      const r = await call("pay", { url }, policy, catalog, undefined, {
+        payingFetchFor: async (_w, o) => {
+          opts = o;
+          return async () => new Response("ok", { status: 200 });
+        },
+      });
+      expect(r.isError, r.text).toBe(false);
+      return { check: opts!.checkPaymentUrl! };
+    };
+
+    it("a host list: its hosts pass, another host and the relay do not, even when listed", async () => {
+      const { check } = await checksFor({ ...anyUser, allowDomains: ["api.example.com", "relay.test"] }, ENTRY);
+      expect(() => check("https://api.example.com/v1/agent/")).not.toThrow();
+      expect(() => check("https://elsewhere.test/charge")).toThrow(/is not in the allowed payer domains/);
+      expect(() => check(`${WALLET.relayUrl}/v1/wallet/x`)).toThrow(/that address is the relay/);
+    });
+
+    it("any address: the relay still does not pass", async () => {
+      const { check } = await checksFor(anyUser, "https://anything.test/x");
+      expect(() => check("https://anything.test/y")).not.toThrow();
+      expect(() => check(`${WALLET.relayUrl}/v1/wallet/x`)).toThrow(/that address is the relay/);
+    });
+
+    it("catalogue only: a path of the same origin outside the catalogue does not pass", async () => {
+      const { check } = await checksFor(catalogUser, ENTRY, loaded());
+      expect(() => check(`${ENTRY}/run`)).not.toThrow();
+      expect(() => check("https://api.example.com/v1/other")).toThrow(/is not in the catalogue of verified services/);
     });
   });
 

@@ -1,5 +1,38 @@
 # @ftptech/canton-agent-wallet
 
+## 2.15.0
+
+### Minor Changes
+
+- Uses `@ftptech/x402-canton-client` 1.5.0: a 402 from another origin is not paid, and the paid request follows
+  a redirect only within its origin. `makePayingFetch` and `makePayingFetchForWallet` take `checkPaymentUrl`
+  and pass it to the client.
+- Uses `@ftptech/x402-canton-core` 1.10.1: before it signs a claim whose issuer it knows (every claim on MainNet)
+  or the withdrawal of an expired offer it sent, the wallet also checks what the transaction creates and
+  archives, and that a withdrawal returns exactly the offer's token and amount.
+- A 408 from a relay route that submits is an unknown outcome, like a 5xx: the submission may still commit, so
+  it is never read as a refusal.
+- `tcSetup` takes `{ onFunding, onFunded }`: each funding is reported before it is submitted and again once it
+  committed.
+- `executeSwap` takes `onInputSend`, called right before the input is sent.
+
+## 2.14.0
+
+### Minor Changes
+
+- Swaps: a CC leg no longer goes to a Tradecraft pool that has no CC preapproval unless you name the venue.
+  With `--venue auto` or no venue the swap goes to Cantex when Cantex can serve it, otherwise it is refused
+  before any ticket is bought or anything is sent. `--venue tradecraft` still goes, with a warning that the
+  swap can take up to about 10 minutes or come back unswapped.
+- Tradecraft queued mode trusts canton-swap-amm-vault 1.3.25, and choices on an older batcher or order run in
+  the venue's trusted package, so a batcher created under an older release keeps working after the venue
+  stops vetting that release.
+- `acceptTransferInstruction` and `InstructionNotPendingError`, used by the hosted MCP's pay-by-handle flow.
+- Library callers: `executeSwap` refuses to send CC to a Tradecraft pool without a CC preapproval unless the
+  ticket carries `allowPoolOffer`, which `resolveSwapTicket` sets only for an explicitly named tradecraft venue.
+- Uses `@ftptech/x402-canton-core` 1.10.0: `extractTransfer` returns a bigint `executeBeforeUs`, so
+  `JSON.stringify` of its whole result throws.
+
 ## 2.13.0
 
 ### Minor Changes

@@ -28,6 +28,10 @@ let failDirect = false;
 /** The endpoint ticket fails after its fee was paid; the send itself fails. */
 let ticketThrowsAfterFee = false;
 let executeThrows = false;
+/** The send's answer is lost: the relay's error says the submission may still commit. */
+let executeUnknown = false;
+/** The output preapproval before the send has that outcome; the input is never sent. */
+let preapprovalUnknown = false;
 let executeResult: Record<string, unknown> = {};
 let throwOnBalanceRead: number | undefined;
 /** What RelayClient.holdings answers; unset, it throws (a read that failed). */
@@ -73,6 +77,13 @@ vi.mock("@ftptech/canton-agent-wallet", async (importOriginal) => {
     executeSwap: async (opts: Record<string, unknown>) => {
       calls.execute.push(opts);
       if (executeThrows) throw new Error("relay POST /v1/tx/execute -> 502 (socket hang up)");
+      if (preapprovalUnknown) {
+        throw new actual.RelayHttpError("relay POST /v1/wallet/preapproval/self/commit -> 503 {}", 503, {}, true);
+      }
+      (opts["onInputSend"] as (() => void) | undefined)?.();
+      if (executeUnknown) {
+        throw new actual.RelayHttpError("relay POST /v1/wallet/submit/execute -> 408 {}", 408, {}, true);
+      }
       return executeResult;
     },
   };
@@ -100,6 +111,8 @@ describe("swap tool", () => {
     failDirect = false;
     ticketThrowsAfterFee = false;
     executeThrows = false;
+    executeUnknown = false;
+    preapprovalUnknown = false;
     ticket = {
       venue: "cantex",
       poolParty: CANTEX_CONNECT_PARTY,
@@ -329,6 +342,13 @@ describe("swap tool", () => {
     expect(r.text).toContain("routed note");
   });
 
+  it("one Tradecraft pool reader goes to the router and the send, so a swap reads its pool once", async () => {
+    await swap(open, { in: "CC", out: "USDCx", amount: "60", venue: "tradecraft" });
+    const read = calls.resolveTicket[calls.resolveTicket.length - 1]!["poolCcStatus"];
+    expect(typeof read).toBe("function");
+    expect(calls.execute[0]!["poolCcStatus"]).toBe(read);
+  });
+
   it("neither leg CC: refused under any per-tx/daily cap, allowed when none is set", async () => {
     ticket = { ...ticket, quote: "0.0001", inInstrument: USDCX, outInstrument: KNOWN_INSTRUMENTS["CBTC"]! };
     const blocked = await swap({ ...open, dailyCap: 100 }, { in: "USDCx", out: "CBTC", amount: "5" });
@@ -425,6 +445,38 @@ describe("swap tool", () => {
     executeThrows = true;
     const r = await swap(open, { in: "CC", out: "USDCx", amount: "60" });
     expect(r.text).toMatch(/funds MOVED/);
+    expect(readLedger(home, Date.now()).spentTodayCC).toBeCloseTo(60.01, 8);
+  });
+
+  it("an input whose send has an unknown outcome is booked before the balance shows it, and the cap then holds", async () => {
+    calls.balances = ["100", "99.99", "99.99"];
+    executeUnknown = true;
+    const r = await swap({ ...open, dailyCap: 70 }, { in: "CC", out: "USDCx", amount: "60" });
+    expect(r.isError).toBe(true);
+    expect(readLedger(home, Date.now()).spentTodayCC).toBeCloseTo(60.01, 8);
+    const again = await swap({ ...open, dailyCap: 70 }, { in: "CC", out: "USDCx", amount: "60" });
+    expect(again.text).toMatch(/daily cap/);
+    expect(calls.execute).toHaveLength(1);
+  });
+
+  it("an unknown outcome before the send (the output preapproval) books only the fee", async () => {
+    calls.balances = ["100", "99.99", "99.99"];
+    preapprovalUnknown = true;
+    const r = await swap({ ...open, dailyCap: 70 }, { in: "CC", out: "USDCx", amount: "60" });
+    expect(r.isError).toBe(true);
+    expect(readLedger(home, Date.now()).spentTodayCC).toBeCloseTo(0.01, 8);
+    preapprovalUnknown = false;
+    const next = await swap({ ...open, dailyCap: 70 }, { in: "CC", out: "USDCx", amount: "10" });
+    expect(next.isError).toBe(false);
+    expect(calls.execute).toHaveLength(2);
+  });
+
+  it("an input whose send has an unknown outcome is booked when the balance cannot be read after it", async () => {
+    calls.balances = ["100", "99.99"];
+    throwOnBalanceRead = 3; // before, after the ticket, then the read after the error
+    executeUnknown = true;
+    const r = await swap(open, { in: "CC", out: "USDCx", amount: "60" });
+    expect(r.isError).toBe(true);
     expect(readLedger(home, Date.now()).spentTodayCC).toBeCloseTo(60.01, 8);
   });
 

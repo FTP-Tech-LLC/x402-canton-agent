@@ -90,6 +90,20 @@ function cantonCoinDso(
  *  input nobody takes stays locked. */
 const EXECUTE_BEFORE_SLACK_MS = 60_000;
 
+/** The furthest ahead a caller may set transfer()'s deadline: until then a
+ *  transfer the ledger never takes keeps its inputs locked. */
+const EXECUTE_BEFORE_MAX_AHEAD_MS = 86_400_000;
+
+function checkedExecuteBefore(ms: number, nowMs: number): number {
+  if (!Number.isSafeInteger(ms) || ms <= nowMs || ms > nowMs + EXECUTE_BEFORE_MAX_AHEAD_MS) {
+    throw new Error(
+      `transfer(): executeBeforeMs must be a whole millisecond after now and at most 24 h ahead ` +
+        `(got ${String(ms)}, now ${nowMs})`
+    );
+  }
+  return ms;
+}
+
 function rid(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -374,6 +388,16 @@ export async function transfer(
      *  send a registry token to a non-preapproved receiver (a swap to a pool) sets
      *  this. See PreparedTransferExpectation.allowRegistryOffer. */
     allowRegistryOffer?: boolean;
+    /** The deadline to write into the command, in whole milliseconds: after now
+     *  and at most 24 h ahead, else this throws before any relay call. The
+     *  signed deadline must then equal it to the microsecond. Absent: now + 10
+     *  minutes, with a minute of slack. */
+    executeBeforeMs?: number | undefined;
+    /** Sign only a one-step Canton Coin delivery through the receiver's
+     *  TransferPreapproval: a tree that would leave a pending instruction, an
+     *  offer or a lock is refused. For a receiver whose pending list nobody
+     *  here can read or accept. */
+    expectDirect?: boolean | undefined;
   }
 ): Promise<string> {
   // `/balance` enumerates AMULET holdings only (its filter names
@@ -395,6 +419,8 @@ export async function transfer(
         "so it would hand a registry factory Canton Coin contract ids"
     );
   }
+  const exactExecuteBeforeMs =
+    opts.executeBeforeMs === undefined ? undefined : checkedExecuteBefore(opts.executeBeforeMs, Date.now());
   const inputHoldingCids =
     opts.inputHoldingCids ?? (await relay.balance(wallet.party)).holdings.map((h) => h.cid);
   const f = await relay.resolveTransferFactory({
@@ -421,7 +447,7 @@ export async function transfer(
       : {}),
   });
   const now = Date.now();
-  const executeBeforeMs = now + 600_000;
+  const executeBeforeMs = exactExecuteBeforeMs ?? now + 600_000;
   const meta = opts.meta ?? {};
   const ex = {
     ExerciseCommand: {
@@ -473,6 +499,18 @@ export async function transfer(
         // its terms from (floor, buy token) and the deadline we set.
         meta,
         executeBeforeMaxMs: executeBeforeMs + EXECUTE_BEFORE_SLACK_MS,
+        ...(exactExecuteBeforeMs !== undefined
+          ? { executeBeforeExactUs: BigInt(exactExecuteBeforeMs) * 1000n }
+          : {}),
+        // Holdings the caller named, with an exact deadline (the send engine's
+        // sends): it tells from those holdings whether the send landed, so the
+        // transfer must spend exactly them.
+        ...(exactExecuteBeforeMs !== undefined && opts.inputHoldingCids !== undefined
+          ? { inputHoldingCidsExact: opts.inputHoldingCids }
+          : {}),
+        // Anything but an explicit false asks for it: a caller that meant
+        // "direct" must never get a two-step transfer from a typo.
+        ...(opts.expectDirect !== undefined && opts.expectDirect !== false ? { requireDirect: true } : {}),
         // Optional caller-intent pins (off by default — the agent has no out-of-
         // band DSO/domain in the base CC flow): the SIGNED synchronizer_id and
         // the instrument admin (DSO). When supplied they close the relay-chosen-
@@ -719,14 +757,26 @@ export function classifyPending(
 export async function claimAll(
   relay: RelayClient,
   wallet: AgentWallet,
-  opts: { hashBinding?: HashBindingOptions } = {}
+  opts: {
+    hashBinding?: HashBindingOptions | undefined;
+    /** Asked about each row when the loop reaches it, so a row that became
+     *  someone else's to accept while earlier rows were claimed is still seen.
+     *  Only an answer of `false` lets the row be claimed: anything else, a
+     *  throw included, leaves it pending and is counted in skippedByCaller.
+     *  The accept of a row it lets through is held to that row: its cid,
+     *  sender, amount and executeBefore (to the microsecond), or nothing is
+     *  signed. A row that does not name all three, or a Canton Coin row on a
+     *  network with no trusted DSO, is not accepted and is listed in `failed`. */
+    skip?: ((p: PendingResult["pending"][number]) => Promise<boolean>) | undefined;
+  } = {}
 ): Promise<{
   claimed: number;
   updateIds: string[];
   /** Instructions left alone because their executeBefore has passed; the
    *  ledger would refuse the accept, so attempting it only burns a prepare. */
   skippedExpired: number;
-  /** Instructions whose accept failed; the others were still attempted. */
+  /** Instructions whose accept failed, or (with `skip`) that could not be held
+   *  to their row; the others were still attempted. */
   failed: Array<{ cid: string; error: string }>;
   /** Offers of a token whose registrar this wallet has no trust anchor for
    *  (KNOWN_REGISTRY_TRUSTED_PARTIES / CANTON_AGENT_REGISTRY_TRUSTED_PARTIES).
@@ -735,6 +785,8 @@ export async function claimAll(
    *  reaches prepare — so an honest-but-unanchored offer cannot trip
    *  verify-before-sign and stop the Canton Coin rows behind it. */
   skippedUntrusted: Array<{ cid: string; admin: string }>;
+  /** Rows `opts.skip` kept back; 0 without it. */
+  skippedByCaller: number;
 }> {
   const hashBinding = opts.hashBinding ?? resolveHashBinding();
   const { pending } = await relay.pending(wallet.party);
@@ -743,8 +795,13 @@ export async function claimAll(
   const skippedUntrusted: Array<{ cid: string; admin: string }> = [];
   const trustedDso = resolveTrustedDsoParty(process.env, wallet.network);
   let skippedExpired = 0;
+  let skippedByCaller = 0;
   const nowMs = Date.now();
   for (const p of pending) {
+    if (opts.skip !== undefined && !(await callerLetsClaim(opts.skip, p))) {
+      skippedByCaller += 1;
+      continue;
+    }
     // ONE BAD INSTRUCTION MUST NOT BLOCK THE REST. This loop used to throw on
     // the first failure, and pending is ordered oldest-first — so a single
     // expired offer (the ledger answers deadline-exceeded to its accept) made
@@ -762,6 +819,14 @@ export async function claimAll(
       continue;
     }
     const { registryAdmin } = verdict;
+    // With `skip` the accept is held to the row it judged (ruling OD30): the
+    // relay that listed the row also prepares the accept, and could otherwise
+    // hand back the accept of an instruction the skip kept back.
+    const pin = opts.skip !== undefined ? rowPin(p, registryAdmin, trustedDso) : undefined;
+    if (typeof pin === "string") {
+      failed.push({ cid: p.cid, error: pin });
+      continue;
+    }
     try {
     const ctx = await relay.resolveAccept({
       instructionCid: p.cid,
@@ -803,6 +868,7 @@ export async function claimAll(
               : trustedDso !== undefined
                 ? { dsoParty: trustedDso }
                 : {}),
+            ...(pin !== undefined ? pin : {}),
           },
         },
         hashBinding
@@ -831,7 +897,123 @@ export async function claimAll(
   }
   // `claimed` is what actually landed, not what was pending — the old value
   // reported every row as claimed even when the call had thrown.
-  return { claimed: updateIds.length, updateIds, skippedExpired, failed, skippedUntrusted };
+  return { claimed: updateIds.length, updateIds, skippedExpired, failed, skippedUntrusted, skippedByCaller };
+}
+
+async function callerLetsClaim(
+  skip: (p: PendingResult["pending"][number]) => Promise<boolean>,
+  p: PendingResult["pending"][number]
+): Promise<boolean> {
+  try {
+    return (await skip(p)) === false;
+  } catch {
+    return false;
+  }
+}
+
+/** A Daml Time as the relay lists it (ISO 8601 in UTC, up to microseconds:
+ *  "2026-08-23T13:06:39.281843Z"), in microseconds; undefined for any other
+ *  form, so a deadline that cannot be read exactly is never guessed. */
+function isoInstantMicros(iso: string): bigint | undefined {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?Z$/.exec(iso);
+  if (m === null) return undefined;
+  const ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+  // Date.UTC rolls an impossible date over (February 30 is March 2): refuse it.
+  if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 19) !== iso.slice(0, 19)) return undefined;
+  return BigInt(ms) * 1000n + BigInt((m[7] ?? "").padEnd(6, "0"));
+}
+
+/** What claimAll with `skip` holds an accept to: the row the skip judged. A
+ *  string says why the row cannot be held to it, so it is not accepted. */
+function rowPin(
+  p: PendingResult["pending"][number],
+  registryAdmin: string | undefined,
+  trustedDso: string | undefined
+): { instructionCid: string; expectTransfer: { sender: string; amount: string; executeBeforeUs: bigint } } | string {
+  const executeBeforeUs = typeof p.executeBefore === "string" ? isoInstantMicros(p.executeBefore) : undefined;
+  if (typeof p.sender !== "string" || p.sender === "" || typeof p.amount !== "string" || p.amount === "" || executeBeforeUs === undefined) {
+    return "not accepted: the pending row does not name the sender, amount and executeBefore to hold the accept to";
+  }
+  // A Canton Coin instruction is read, and so held to the row, only with the DSO.
+  if (registryAdmin === undefined && trustedDso === undefined) {
+    return "not accepted: no trusted DSO for this network to hold the accept to (set CANTON_AGENT_DSO_PARTY)";
+  }
+  return { instructionCid: p.cid, expectTransfer: { sender: p.sender, amount: p.amount, executeBeforeUs } };
+}
+
+/** The instruction named to acceptTransferInstruction is not in this wallet's
+ *  pending list: taken, withdrawn, expired or never there. */
+export class InstructionNotPendingError extends Error {
+  constructor(readonly cid: string) {
+    super(`transfer instruction ${cid} is not pending for this wallet, so there is nothing to accept`);
+    this.name = "InstructionNotPendingError";
+  }
+}
+
+/**
+ * Accept ONE named Canton Coin transfer instruction. Before signing, the accept
+ * is held to that instruction, to the sender, amount and deadline (to the
+ * microsecond) the caller expects of it, to this wallet as its receiver and to
+ * the network's DSO. The instruction must be in the pending list first: absent,
+ * nothing is resolved or prepared. Relay errors propagate as they are, so a
+ * 503's body keeps the submission id this call sent.
+ */
+export async function acceptTransferInstruction(
+  relay: RelayClient,
+  wallet: AgentWallet,
+  instructionCid: string,
+  opts: {
+    expect: { sender: string; amount: string; executeBeforeUs: bigint };
+    hashBinding?: HashBindingOptions | undefined;
+  }
+): Promise<{ updateId: string }> {
+  const dsoParty = resolveTrustedDsoParty(process.env, wallet.network);
+  if (dsoParty === undefined) {
+    throw new PreparedTransferMismatchError(
+      `accept: no trusted DSO party for network ${JSON.stringify(wallet.network)} — set ` +
+        `CANTON_AGENT_DSO_PARTY; the instruction cannot be held to the DSO without it, so nothing is signed`
+    );
+  }
+  // Core compares the deadline only when one is given: without this a caller
+  // passing no bigint would lose the microsecond pin without noticing.
+  if (typeof opts.expect.executeBeforeUs !== "bigint") {
+    throw new TypeError("acceptTransferInstruction(): expect.executeBeforeUs must be a bigint, in microseconds");
+  }
+  const { pending } = await relay.pending(wallet.party);
+  if (!pending.some((p) => p.cid === instructionCid)) throw new InstructionNotPendingError(instructionCid);
+  const ctx = await relay.resolveAccept({ instructionCid });
+  const ex = {
+    ExerciseCommand: {
+      templateId: TI_IFACE,
+      contractId: instructionCid,
+      choice: "TransferInstruction_Accept",
+      choiceArgument: {
+        extraArgs: { context: ctx.choiceContextData, meta: { values: {} } },
+      },
+    },
+  };
+  const updateId = await prepareSignExecute(
+    relay,
+    wallet,
+    [ex],
+    ctx.disclosedContracts,
+    {
+      kind: "accept",
+      expect: {
+        selfParty: wallet.party,
+        nowMs: Date.now(),
+        dsoParty,
+        instructionCid,
+        expectTransfer: {
+          sender: opts.expect.sender,
+          amount: opts.expect.amount,
+          executeBeforeUs: opts.expect.executeBeforeUs,
+        },
+      },
+    },
+    opts.hashBinding ?? resolveHashBinding()
+  );
+  return { updateId };
 }
 
 /** The status of a registry offer still waiting on its receiver. */

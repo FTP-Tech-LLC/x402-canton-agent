@@ -1,10 +1,19 @@
 {
   "name": "@ftptech/canton-x402-mcp",
   "private": false,
-  "version": "2.10.0",
+  "version": "2.12.0",
   "description": "MCP server that gives an AI agent a self-custody Canton x402 wallet with spend limits set by its owner.",
   "license": "Apache-2.0",
   "author": "FTP team",
+  "homepage": "https://github.com/FTP-Tech-LLC/x402-canton-agent/tree/main/packages/mcp#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/FTP-Tech-LLC/x402-canton-agent.git",
+    "directory": "packages/mcp"
+  },
+  "bugs": {
+    "url": "https://github.com/FTP-Tech-LLC/x402-canton-agent/issues"
+  },
   "type": "module",
   "bin": {
     "canton-x402-mcp": "./dist/bin.js"
@@ -27,7 +36,7 @@
   },
   "dependencies": {
     "@ftptech/canton-agent-wallet": "workspace:^",
-    "@ftptech/x402-canton-core": "^1.9.3",
+    "@ftptech/x402-canton-core": "^1.10.1",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "zod": "^3.25.76"
   },

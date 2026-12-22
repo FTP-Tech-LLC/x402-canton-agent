@@ -160,6 +160,8 @@ function stubRelay(tamper: Tamper = {}) {
 
 const TRADECRAFT: SwapTicket = {
   venue: "tradecraft",
+  // The stub's pool has no CC preapproval, as a named tradecraft venue allows.
+  allowPoolOffer: true,
   poolParty: POOL,
   minOutput: "4.9500000000",
   memoKey: CANTEX_MEMO_KEY,

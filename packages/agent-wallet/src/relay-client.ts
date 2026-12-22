@@ -275,7 +275,7 @@ export const PAY_AND_CLAIM_RELAY_ROUTES = {
   submitExecute: "/v1/wallet/submit/execute",
 } as const;
 
-/** Relay calls that SUBMIT to the ledger. A timeout, dropped connection or 5xx
+/** Relay calls that SUBMIT to the ledger. A timeout, dropped connection, 408 or 5xx
  *  on one of these is not a failure: the submission may still commit, so it
  *  must not read as "retry". Onboarding is left out: nothing can be paid twice
  *  there, and a re-run makes a new party. */
@@ -376,7 +376,7 @@ export function isHoldingsExceedNodeLimitError(err: unknown): boolean {
 }
 
 /** True when `err`, or an error it wraps, is a relay submission whose outcome
- *  is unknown (timeout, dropped connection or 5xx on a submitting route). */
+ *  is unknown (timeout, dropped connection, 408 or 5xx on a submitting route). */
 export function isOutcomeUnknownError(err: unknown): boolean {
   let cur: unknown = err;
   for (let depth = 0; cur && depth < 6; depth++) {
@@ -512,9 +512,10 @@ export class RelayClient {
       // act on — which deadline lapsed, and when.
       const why = explainRelayFailure(text);
       // The relay answers 5xx when its own hop to the participant fails, which
-      // can be after the participant took a submission: only a 4xx is a refusal.
+      // can be after the participant took a submission: only a 4xx other than 408 is a refusal.
       // A rejection verdict is the participant's answer, so not unknown.
-      const outcomeUnknown = submitting && r.status >= 500 && !PARTICIPANT_REJECTED.test(text);
+      const outcomeUnknown =
+        submitting && (r.status >= 500 || r.status === 408) && !PARTICIPANT_REJECTED.test(text);
       const retryAfter = Number(r.headers?.get?.("retry-after") ?? NaN);
       throw new RelayHttpError(
         `relay ${method} ${path} -> ${r.status} ${text.slice(0, 200)}` +

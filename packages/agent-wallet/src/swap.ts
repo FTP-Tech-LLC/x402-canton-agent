@@ -21,7 +21,7 @@
  *    unfilled trade returns
  *    the input either way.
  */
-import { RelayClient, isOutcomeUnknownError } from "./relay-client.js";
+import { RelayClient, RelayHttpError, isOutcomeUnknownError, type PendingResult } from "./relay-client.js";
 import { readSignerFromWallet } from "./keys.js";
 import { withdraw } from "./withdraw.js";
 import { selfProvisionPreapproval, selfProvisionRegistryPreapproval, claimAll } from "./tx.js";
@@ -70,6 +70,10 @@ export interface SwapTicket {
   inInstrument: SwapInstrument;
   /** The instrument expected back (null = CC). */
   outInstrument: SwapInstrument;
+  /** Set by resolveSwapTicket when the caller named the tradecraft venue: a CC
+   *  input then goes to the pool even without its CC preapproval, as a slow
+   *  offer. Never taken from the swap endpoint. */
+  allowPoolOffer?: true;
 }
 
 /** Lifetime of a CC TransferPreapproval that a Cantex sale for CC creates, in
@@ -162,6 +166,13 @@ const KNOWN_CC_POOL_ORDER: Readonly<Record<string, readonly [string, string]>> =
  *  or undefined if we do not have it hardcoded. `other` is the non-CC symbol. */
 function knownCcPoolOrder(other: string): readonly [string, string] | undefined {
   return KNOWN_CC_POOL_ORDER[other.toLowerCase()];
+}
+
+/** The pool party of a CC/`other` pair from the fallback table, or undefined
+ *  for a pair not in it. */
+export function knownCcPoolParty(other: string, ammCid: string): string | undefined {
+  const order = knownCcPoolOrder(other);
+  return order ? derivePoolParty(order[0], order[1], ammCid) : undefined;
 }
 
 /** One pool row from Tradecraft `/v1/pools`, reduced to what a swap needs: the
@@ -874,6 +885,14 @@ export interface ExecuteSwapOpts {
   sleep?: (ms: number) => Promise<void>;
   claimAttempts?: number;
   claimIntervalMs?: number;
+  /** Given to every claim this swap makes, as claimAll's `skip`. */
+  claimSkip?: ((p: PendingResult["pending"][number]) => Promise<boolean>) | undefined;
+  /** The pool reader the routing used (tradecraftPoolCcStatus), so a CC input
+   *  to Tradecraft reads its pool once per swap. Absent, one is made here. */
+  poolCcStatus?: ((poolParty: string) => Promise<PoolCcStatus>) | undefined;
+  /** Called right before the input is sent. Nothing of the input left the
+   *  wallet before it, whatever failed. */
+  onInputSend?: (() => void) | undefined;
 }
 
 export interface SwapResult {
@@ -1089,6 +1108,53 @@ export async function ensureCantexCcPreapproval(
   };
 }
 
+/** A Tradecraft pool's Canton Coin preapproval, as the relay reads it. `direct`:
+ *  the pool takes CC in one step. `offer`: it has no live one, so CC waits as a
+ *  two-step offer that the pool may take up to about 10 minutes to accept, or
+ *  hand back (MainNet, 15.12: 31 of 32 CC pools). `unknown`: not readable. */
+export type PoolCcStatus = { kind: "direct" } | { kind: "offer" } | { kind: "unknown"; why: string };
+
+/** Reads a pool's CC preapproval once per pool, so one reader given to
+ *  resolveSwapTicket and executeSwap reads a pool once per swap. A failed read
+ *  is `unknown`, never a throw. */
+export function tradecraftPoolCcStatus(
+  relay: Pick<RelayClient, "preapprovalStatus">,
+  wallet: Pick<AgentWallet, "network">
+): (poolParty: string) => Promise<PoolCcStatus> {
+  const reads = new Map<string, Promise<PoolCcStatus>>();
+  return (poolParty) => {
+    let read = reads.get(poolParty);
+    if (read === undefined) {
+      read = readPoolCcStatus(relay, wallet, poolParty);
+      reads.set(poolParty, read);
+    }
+    return read;
+  };
+}
+
+async function readPoolCcStatus(
+  relay: Pick<RelayClient, "preapprovalStatus">,
+  wallet: Pick<AgentWallet, "network">,
+  poolParty: string
+): Promise<PoolCcStatus> {
+  const dso = resolveTrustedDsoParty(process.env, wallet.network);
+  if (dso === undefined) return { kind: "unknown", why: `no trusted DSO party for ${wallet.network}` };
+  try {
+    const has = (await relay.preapprovalStatus(poolParty, dso)).hasPreapproval;
+    if (has === true) return { kind: "direct" };
+    return has === false ? { kind: "offer" } : { kind: "unknown", why: "the relay could not tell" };
+  } catch (e) {
+    return { kind: "unknown", why: e instanceof RelayHttpError ? `the relay answered HTTP ${e.status}` : "no answer from the relay" };
+  }
+}
+
+/** Why a pool is not `direct`, for a note or an error. `pool` is its party or
+ *  a label. */
+export function poolCcStatusText(pool: string, s: PoolCcStatus): string {
+  const name = `the Tradecraft pool ${pool.split("::")[0]}`;
+  return s.kind === "unknown" ? `the CC preapproval of ${name} could not be checked (${s.why})` : `${name} has no CC preapproval`;
+}
+
 export async function executeSwap(opts: ExecuteSwapOpts): Promise<SwapResult> {
   const wallet = opts.wallet ?? loadWallet();
   if (!wallet) throw new Error("no wallet — run `create` first");
@@ -1096,7 +1162,18 @@ export async function executeSwap(opts: ExecuteSwapOpts): Promise<SwapResult> {
     opts.relay ??
     new RelayClient({ relayUrl: wallet.relayUrl, apiKey: opts.apiKey, readSigner: readSignerFromWallet(wallet) });
   const hashBinding = opts.hashBinding ?? resolveHashBinding();
+  const claimSkip = opts.claimSkip !== undefined ? { skip: opts.claimSkip } : {};
   const { ticket } = opts;
+
+  if ((ticket.venue ?? "tradecraft") === "tradecraft" && ticket.inInstrument === null && ticket.allowPoolOffer !== true) {
+    const status = await (opts.poolCcStatus ?? tradecraftPoolCcStatus(relay, wallet))(ticket.poolParty);
+    if (status.kind !== "direct") {
+      throw new Error(
+        `swap: ${poolCcStatusText(ticket.poolParty, status)}. Without one the CC reaches the pool as a slow offer that can take ` +
+          "minutes or come back. The CC was not sent. To send it anyway, name the tradecraft venue (the ticket's allowPoolOffer)"
+      );
+    }
+  }
 
   // (1) OUTPUT PREAPPROVAL (direct settlement). REQUIRED for a registry output:
   // the pool delivers the counter-asset only to a preapproved receiver, so without
@@ -1156,7 +1233,7 @@ export async function executeSwap(opts: ExecuteSwapOpts): Promise<SwapResult> {
   // unclaimed offer accepted mid-wait would otherwise register as a balance rise
   // and be reported as this swap's output. Pre-send, so failing here is SAFE
   // (nothing has moved yet — let it propagate and abort).
-  if (wait) await claimAll(relay, wallet, { hashBinding });
+  if (wait) await claimAll(relay, wallet, { hashBinding, ...claimSkip });
   const baselineRead = wait ? await readOutputBalance() : { sum: "0", complete: true };
   const outputBaseline = baselineRead.sum;
   // Pre-send, so the caller can still decide; the send itself is unaffected.
@@ -1189,11 +1266,13 @@ export async function executeSwap(opts: ExecuteSwapOpts): Promise<SwapResult> {
   // key. The ticket's pool party was derived from (or validated against, on the
   // endpoint path via assertTicketMatchesIntent) the CALLER's trusted amm_cid, so
   // it cannot have been redirected by an untrusted quote source.
+  opts.onInputSend?.();
   const sent = await withdraw({
     to: ticket.poolParty,
     amount: opts.amount,
     apiKey: opts.apiKey,
     hashBinding,
+    checkLanded: false,
     // Attach the memo ONLY when a memo key is set. Tradecraft: the value is the
     // slippage floor (omitted → market fill). Cantex: the value is the buy symbol
     // (always set). `memoValue` falls back to `minOutput` for older Tradecraft-only
@@ -1247,7 +1326,7 @@ export async function executeSwap(opts: ExecuteSwapOpts): Promise<SwapResult> {
       try {
         // Claimed every tick, observable or not: a trade the venue will not
         // fill can come back as an offer, and only a claim recovers it.
-        const r = await claimAll(relay, wallet, { hashBinding });
+        const r = await claimAll(relay, wallet, { hashBinding, ...claimSkip });
         claimedUpdateIds.push(...r.updateIds);
         // An incomplete BASELINE is never compared against: it is a prefix of
         // the oldest holdings, the delivery is the newest, and one prefix minus

@@ -1,5 +1,28 @@
 # @ftptech/canton-x402-mcp
 
+## 2.12.0
+
+### Minor Changes
+
+- Uses `@ftptech/canton-agent-wallet` 2.15.0.
+- `pay` with `--allow-domains` set to hosts or `*` pays only a 402 from the origin of the URL it was given. The
+  paid request follows a redirect only within that origin, to URLs that pass the same domain and relay checks.
+  A catalogue-only wallet still refuses every redirect.
+- The history line of a payment names the host that answered it.
+- `withdraw` counts a send answered 408 against the caps, as it counts a 5xx: its outcome is unknown.
+- `swap` counts a CC input whose send has an unknown outcome against the caps. For an unknown outcome before
+  the input is sent it counts only what the balance shows gone, such as the ticket fee.
+- `tradecraft_queued_setup` counts each CC funding as it commits. On an unknown outcome it counts only a CC
+  funding that was in flight.
+
+## 2.11.0
+
+### Minor Changes
+
+- Uses `@ftptech/canton-agent-wallet` 2.14.0.
+- `swap_quote` reads each Tradecraft pool's CC preapproval as `swap` does: it does not recommend a slow pool
+  and says when a swap would be refused. The `swap` tool's venue description states the rule.
+
 ## 2.10.0
 
 ### Minor Changes

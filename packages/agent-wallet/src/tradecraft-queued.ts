@@ -540,8 +540,18 @@ export interface TcSetupResult {
 
 /** Idempotent setup: the batcher, then an allocation for each pool instrument
  *  that has none — funded from `fund[symbol]` when given, empty otherwise. An
- *  existing allocation is kept, and topped up by `fund[symbol]` when given. */
-export async function tcSetup(ctx: TcContext, pool: TcPool, fund: Record<string, string> = {}): Promise<TcSetupResult> {
+ *  existing allocation is kept, and topped up by `fund[symbol]` when given.
+ *  `onFunding` hears of each funding before it is submitted, and `onFunded`
+ *  once it committed, before the next one starts. */
+export async function tcSetup(
+  ctx: TcContext,
+  pool: TcPool,
+  fund: Record<string, string> = {},
+  hooks: {
+    onFunding?: (symbol: string) => void;
+    onFunded?: (symbol: string, amount: string) => Promise<void> | void;
+  } = {}
+): Promise<TcSetupResult> {
   for (const s of Object.keys(fund)) {
     if (!pool.instruments[s]) throw new Error(`tradecraft: ${s} is not an instrument of ${pool.ammId}`);
   }
@@ -559,14 +569,18 @@ export async function tcSetup(ctx: TcContext, pool: TcPool, fund: Record<string,
     if (have) {
       const add = fund[sym];
       if (add !== undefined) {
+        hooks.onFunding?.(sym);
         const funded = await topUpWithRetry(ctx, pool, sym, have, add);
+        await hooks.onFunded?.(sym, add);
         allocations[sym] = { created: false, toppedUp: true, funding: fromAtoms(toAtoms(funded.funding) + toAtoms(add)) };
       } else {
         allocations[sym] = { created: false, funding: have.funding };
       }
       continue;
     }
+    if (fund[sym] !== undefined) hooks.onFunding?.(sym);
     await createAllocation(ctx, pool, sym, fund[sym]);
+    if (fund[sym] !== undefined) await hooks.onFunded?.(sym, fund[sym]);
     allocations[sym] = { created: true, funding: fund[sym] ?? "0" };
   }
   return {
@@ -642,7 +656,7 @@ export async function tcOrders(
     [
       {
         ExerciseCommand: {
-          templateId: batcher.templateId,
+          templateId: venueTemplateId(pool, resolveTradecraftPackageIds(ctxParts(ctx).env), batcher.templateId),
           contractId: batcher.contractId,
           choice: "SwapOrderBatcher_CreateOrdersV2",
           choiceArgument: {
@@ -694,7 +708,7 @@ export async function tcCancel(
         [
           {
             ExerciseCommand: {
-              templateId: o.templateId,
+              templateId: venueTemplateId(pool, resolveTradecraftPackageIds(ctxParts(ctx).env), o.templateId),
               contractId: o.contractId,
               choice: "SwapOrder_WithdrawV3",
               choiceArgument: { tradingBalanceCids: [], settlementHelpers: null },
@@ -725,6 +739,14 @@ export async function tcCancel(
 export function withdrawalPackageId(pool: Pick<TcPool, "ammRules">, trusted: readonly string[]): string {
   const live = pool.ammRules.templateId.split(":")[0] ?? "";
   return trusted.includes(live) ? live : trusted[0]!;
+}
+
+/** A choice on one of the agent's Tradecraft contracts runs in the package
+ *  withdrawalPackageId picks: an upgrade of the one the contract was created in,
+ *  so an old batcher or order stays usable after the venue stops vetting its
+ *  creation package. */
+export function venueTemplateId(pool: Pick<TcPool, "ammRules">, trusted: readonly string[], contractTemplateId: string): string {
+  return `${withdrawalPackageId(pool, trusted)}:${contractTemplateId.split(":").slice(1).join(":")}`;
 }
 
 /** Ask the venue to release the agent's `symbol` allocation on `pool` to the
