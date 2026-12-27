@@ -64,8 +64,8 @@ describe("resolveSwapIntent — fail closed on the legs", () => {
   });
 
   it("an unknown symbol is an error naming the caller's label, never a CC fallback", () => {
-    expect(() => resolveSwapIntent("USDC", "CC", { in: "--in", out: "--out" })).toThrow(
-      /--in "USDC" is not a known instrument/
+    expect(() => resolveSwapIntent("USDX", "CC", { in: "--in", out: "--out" })).toThrow(
+      /--in "USDX" is not a known instrument/
     );
     expect(() => resolveSwapIntent("CC", "nope")).toThrow(/out "nope" is not a known instrument/);
   });

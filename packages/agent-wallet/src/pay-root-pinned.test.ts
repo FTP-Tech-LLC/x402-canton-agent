@@ -170,6 +170,14 @@ describe("payViaTransferFactory: the captured payments still sign", () => {
     const r = await payUsdcx(USDCX);
     expect(r.signatureB64.length).toBeGreaterThan(0);
   });
+
+  it("only with a deadline that an honest relay can set", async () => {
+    const c = CC_CASES[0];
+    const latest = rootOf(fx(c.name)).t.executeBeforeMs! - 3_660_000;
+    const pay = (now: number) => payCc({ ...c, now: new Date(now).toISOString() } as never, fx(c.name));
+    await expect(pay(latest)).resolves.toBeDefined();
+    await expect(pay(latest - 1)).rejects.toThrow(/executeBefore .* intended no later/);
+  });
 });
 
 describe("payViaTransferFactory: what a relay with its own package could hand back", () => {

@@ -1,5 +1,49 @@
 # @ftptech/canton-agent-wallet
 
+## 2.17.0
+
+### Minor Changes
+
+- `pay` pays sellers that take only USDC on Base or Solana. FTP's service signs the USDC payment and charges the wallet
+  the price plus 4% in CC, or plus 3% in USDCx, for up to $1 a payment. On by default on MainNet: a 402 that used to be
+  refused is now paid, within `--max` and the other limits. `CANTON_AGENT_CROSSCHAIN_URL=off` turns it off.
+- `--pay-to` takes the seller's address on Base or Solana for such a payment.
+- If the seller does not take the USDC, what was paid becomes credit and lowers the price of later payments of this
+  kind.
+- Library: `crossChain` and `onCrossChainPayment` in `makePayingFetch`, off unless `crossChain` is passed;
+  `resolveCrossChain`, `readBaseOffer`, `readSolanaOffer`, `describeCrossChainPayment`, `isNothingPaid`.
+- `pay` sends any request: `--method`, `--header` and `--data`.
+- `pay` refuses options it does not know. Before, it ignored them. `--help` prints the help and does nothing else.
+- A 402 with nothing on Canton says which networks the seller takes. Before, it said that the wallet supports
+  transfer-factory only.
+- Exit 1 of `pay` means nothing was paid. Before, it meant nothing was signed.
+- `pay` exits 2 when the seller's answer to a payment breaks off. Before, it exited 1.
+- A wallet that holds too little for a payment says so. Before, it showed the relay's raw answer.
+- Uses `@ftptech/x402-canton-client` 1.7.0.
+
+## 2.16.1
+
+### Patch Changes
+
+- A registry token can be paid from a holding with a label.
+- A payment whose deadline is more than an hour ahead is not signed.
+- Uses `@ftptech/x402-canton-ledger` 0.6.10 and `@ftptech/x402-canton-core` 1.12.0.
+
+## 2.16.0
+
+### Minor Changes
+
+- Circle's USDC on Canton: `balance`, `preapproval`, `pay --asset USDC`, `withdraw`, `claim` and `merge`,
+  through a relay that has it enabled. It is another token than USDCx.
+- A transaction is signed under the hashing scheme its bytes ask for: V3 for USDC, V2 for every other token.
+- A transaction whose bytes are not in the encoding a participant writes is refused before signing.
+- `merge` waits out a relay that answers 503 `registry_busy`.
+- `pay --asset` names the issuer when a 402 offers a token that only shares the name.
+- `SWAP_TOKENS` lists the known tokens `swap` offers: every one of `KNOWN_INSTRUMENTS` but USDC, which no venue
+  trades yet.
+- Uses `@ftptech/x402-canton-ledger` 0.6.9, `@ftptech/x402-canton-core` 1.11.0 and `@ftptech/x402-canton-client`
+  1.6.0.
+
 ## 2.15.0
 
 ### Minor Changes

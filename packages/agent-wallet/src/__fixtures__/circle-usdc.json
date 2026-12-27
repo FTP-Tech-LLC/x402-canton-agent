@@ -1,0 +1,49 @@
+{
+  "admin": "usdc-admin::1220e3c70f35521e0d7015bf82b7e7b1085a33f074ae997f64700cefbb174c14517d",
+  "payer": "payer::122036585f51cd22ba2368ba236647e2d5a330d412bf89b72433eb1b2dd3d735f076",
+  "merchant": "merchant::12201452a68183a462416af41957ed2537495c28eb08a2c24bff609ee132d11e9bb1",
+  "stranger": "stranger::12208a84061fa773da71b757c619159e66350d275526650c39da1a03a7fc8663a72c",
+  "monitors": [
+    "usdc-tx-monitor-1::122007a7f2e02ee0342bfcfaf5319e3563934ad33e84d21b7cac2e421c16f3a800de",
+    "usdc-tx-monitor-2::1220294330dbda962ec83479c78f7a13d909b92dc7cb7a5de38e726d14ccbc736de3",
+    "usdc-tx-monitor-3::1220766041251cc22b032a5fd8ec0e780089a6492e6f62e4fb0e3a36ec2690dfe276"
+  ],
+  "files": {
+    "direct": {
+      "hash": "cUwqK1sogFBz+guEMSmo9r4S7DYTIGliS+IONhegCmk=",
+      "preparationTimeMs": 1798046587973
+    },
+    "direct-exact": {
+      "hash": "RIsbsTWUsG0rzNh+TLjhydjdP2BXAdkz1BHJTuc9bSk=",
+      "preparationTimeMs": 1798046587469
+    },
+    "offer": {
+      "hash": "RqmaOJiC5Z71FEI9rvYat9ExwXXJSArG2crf0k1OGxc=",
+      "preparationTimeMs": 1798046589039
+    },
+    "self": {
+      "hash": "ORkxrzMHeo0rSSRkbgZH5iAhaH2qo9z3PCacE6nx9w8=",
+      "preparationTimeMs": 1798046587847
+    },
+    "self-no-preapproval": {
+      "hash": "lQSXX93afJfrFSxX80grfTR3CxtIa3secB3CSknheuU=",
+      "preparationTimeMs": 1798046590371
+    },
+    "accept": {
+      "hash": "n3wOZ+WdT+9qCrsBfWjXliaRb3kbqhHQJOnTijt+Rw0=",
+      "preparationTimeMs": 1798046589752
+    },
+    "withdraw-expired": {
+      "hash": "oat08mJ8w9ksQJRxU9wGwVPHW+fLz9b9WwkxOmJTYk8=",
+      "preparationTimeMs": 1798046596080
+    },
+    "preapproval-create": {
+      "hash": "jSyGyFH3xgeiRuBCu4sZ3qegU55haFqNqNccRvzgwdE=",
+      "preparationTimeMs": 1798046580962
+    },
+    "preapproval-exists": {
+      "hash": "OUeLc2g2RNLJAnrYnwr1YKuY5sTTcewisnvlthHUn+4=",
+      "preparationTimeMs": 1798046586182
+    }
+  }
+}

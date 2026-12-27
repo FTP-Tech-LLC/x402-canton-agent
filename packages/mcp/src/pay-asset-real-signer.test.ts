@@ -6,6 +6,7 @@ import { KNOWN_INSTRUMENTS, generateAgentKey, makePayingFetchForWallet } from "@
 import { registerWalletTools } from "./tools.js";
 
 const U = KNOWN_INSTRUMENTS.USDCx!;
+const C = KNOWN_INSTRUMENTS.USDC!;
 const DSO = "DSO::1220b1431ef217342db44d516bb9befde802be7d8899637d290895fa58880f19accc";
 const RELAY = "https://relay.test";
 const URL_ = "https://api.example.com/x";
@@ -25,23 +26,25 @@ const entry = (asset: string, admin: string, id: string) => ({
   },
 });
 
-/** A merchant whose 402 lists USDCx FIRST and Canton Coin second. The relay
+/** A merchant whose 402 lists USDCx FIRST and Canton Coin last. The relay
  *  refuses everything: a payment that reaches it got past every check in the
  *  signer (consent, ceilings), which is what these tests look at. */
 let relayCalls = 0;
-function stubNetwork(): void {
+/** What the relay was asked last. */
+let asked = "";
+function stubNetwork(
+  accepts = [entry("USDCx", U.admin, U.id), entry("USDC", C.admin, C.id), entry("CC", DSO, "Amulet")]
+): void {
   relayCalls = 0;
-  const required = {
-    x402Version: 2,
-    resource: { url: URL_ },
-    accepts: [entry("USDCx", U.admin, U.id), entry("CC", DSO, "Amulet")],
-  };
+  asked = "";
+  const required = { x402Version: 2, resource: { url: URL_ }, accepts };
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: string | URL | Request) => {
+    vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (url.startsWith(RELAY)) {
         relayCalls += 1;
+        asked = String(init?.body ?? "");
         throw new Error("relay reached");
       }
       return new Response("{}", {
@@ -121,24 +124,24 @@ describe("pay against a 402 that lists USDCx first, through the real signer", ()
     expect(relayCalls).toBe(0);
   });
 
-  it("asset omitted and no CC offered: refused in the agent's terms, nothing reaches the relay", async () => {
-    const required = { x402Version: 2, resource: { url: URL_ }, accepts: [entry("USDCx", U.admin, U.id)] };
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: string | URL | Request) => {
-        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-        if (url.startsWith(RELAY)) {
-          relayCalls += 1;
-          throw new Error("relay reached");
-        }
-        return new Response("{}", {
-          status: 402,
-          headers: { "PAYMENT-REQUIRED": Buffer.from(JSON.stringify(required)).toString("base64") },
-        });
-      })
-    );
+  it.each([
+    ["USDCx", U.admin],
+    ["USDC", C.admin],
+  ])("asset omitted, only %s offered: refused in the agent's terms, nothing reaches the relay", async (id, admin) => {
+    stubNetwork([entry(id, admin, id)]);
     const said = await pay({});
-    expect(said).toBe('pay: this API does not take CC; it asks for USDCx. Pass asset "USDCx" to pay in USDCx. Nothing was paid.');
+    expect(said).toBe(`pay: this API does not take CC; it asks for ${id}. Pass asset "${id}" to pay in ${id}. Nothing was paid.`);
+    expect(relayCalls).toBe(0);
+  });
+
+  it("a USDC of another issuer: not suggested and not paid, even when the wallet trusts that issuer's registry", async () => {
+    stubNetwork([entry("USDC", KNOWN_INSTRUMENTS.CBTC!.admin, "USDC")]);
+    const refused = "pay: this API does not take CC; it asks for USDC. This wallet cannot pay it. Nothing was paid.";
+    expect(await pay({})).toBe(refused);
+    expect(await pay({ asset: "USDC" })).toBe(refused);
+    expect(relayCalls).toBe(0);
+    stubNetwork([entry("USDC", "usdc-admin::1220ffff", "USDC")]);
+    expect(await pay({ asset: "USDC" })).toContain("does not offer that instrument (offered: USDC of usdc-admin::1220ffff)");
     expect(relayCalls).toBe(0);
   });
 
@@ -148,9 +151,10 @@ describe("pay against a 402 that lists USDCx first, through the real signer", ()
     expect(relayCalls).toBeGreaterThan(0);
   });
 
-  it('asset "USDCx": consent and a USDCx cap come with it, so the USDCx entry is paid', async () => {
-    const said = await pay({ asset: "USDCx" });
+  it.each(["USDCx", "USDC"])('asset "%s": consent and its cap come with it, so that entry is paid', async (asset) => {
+    const said = await pay({ asset });
     expect(said).not.toMatch(/not configured to spend|denominated in Canton Coin|configured only for/);
     expect(relayCalls).toBeGreaterThan(0);
+    expect(JSON.parse(asked)).toMatchObject({ instrumentId: KNOWN_INSTRUMENTS[asset]! });
   });
 });

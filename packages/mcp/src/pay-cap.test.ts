@@ -153,7 +153,7 @@ describe("--single-payment reaches the paying fetch", () => {
 describe("a payment refused at the owner's limit says where to raise it", () => {
   let home: string;
   const LIMITS = "https://pay.example/account#limits";
-  const REFUSAL = "refusing to sign: payment amount 10 exceeds the max payment value 5 (the merchant over-quoted)";
+  const REFUSAL = "refusing to sign: payment amount 10 exceeds the max payment value 5 CC. Nothing was paid";
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "x402mcp-hint-"));
     seen.length = 0;

@@ -9,6 +9,8 @@ import { readLedger } from "./policy.js";
 import { registerWalletTools, type WalletToolDeps } from "./tools.js";
 import type * as AgentWallet from "@ftptech/canton-agent-wallet";
 
+const UPD = `1220${"ab".repeat(32)}`;
+
 const enc = new TextEncoder();
 const WALLET = { party: "agent::1220aaa", relayUrl: "https://relay.test", network: "canton:mainnet" };
 
@@ -200,7 +202,7 @@ describe("what pay does outside the queue", () => {
           ),
           {
             status: 200,
-            headers: { "payment-response": Buffer.from(JSON.stringify({ transaction: "1220upd" })).toString("base64") },
+            headers: { "payment-response": Buffer.from(JSON.stringify({ transaction: UPD })).toString("base64") },
           }
         ),
     });
@@ -209,7 +211,7 @@ describe("what pay does outside the queue", () => {
       return new Response("not found", { status: 404 });
     });
     expect(await pay(h.deps)).toBe(
-      "HTTP 200; spent 0.0000000000 CC; balance 10.0000000000 CC; updateId 1220upd\n--- response body ---\nok"
+      `HTTP 200; spent 0.0000000000 CC; balance 10.0000000000 CC; updateId ${UPD}\n--- response body ---\nok`
     );
     expect(heldAt).toEqual({ lighthouse: 0, body: 0 });
   });

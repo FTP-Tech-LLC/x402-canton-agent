@@ -27,6 +27,7 @@ import type {
 import type { ExactScheme } from "@ftptech/x402-canton-core";
 import { encodeInlinePaymentPayload } from "@ftptech/x402-canton-core";
 import { wireAmountToLedgerDecimal } from "@ftptech/x402-canton-core";
+import { quoted } from "./quoted.js";
 import type { CantonSigner } from "./signer.js";
 
 export interface CantonPaymentEnvelope {
@@ -61,7 +62,7 @@ export class SchemeMethodMismatchError extends Error {
         : "";
     super(
       `this wallet supports ${supported} only; the resource requires ` +
-        `${required}.${hint}`
+        `${quoted(required)}.${hint}`
     );
     this.name = "SchemeMethodMismatchError";
   }

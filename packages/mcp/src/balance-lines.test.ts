@@ -74,7 +74,7 @@ describe("limitLines with the USDCx budget", () => {
   it("adds the USDCx line under the CC line only when asked", () => {
     expect(limitLines(both, { ...led(4.5), spentTodayUSDCx: 4.25 }, { usdcx: true })).toEqual([
       "limits: today 15.5 of 20 CC left, up to 5 CC per payment; max_cc caps a whole pay call",
-      "limits in USDCx: today 0.75 of 5 USDCx left, up to 0.75 USDCx per payment",
+      "limits in USDCx and USDC, counted together: today 0.75 of 5 left, up to 0.75 per payment",
     ]);
     expect(limitLines(both, led(4.5))).toEqual([
       "limits: today 15.5 of 20 CC left, up to 5 CC per payment; max_cc caps a whole pay call",
@@ -83,27 +83,27 @@ describe("limitLines with the USDCx budget", () => {
 
   it("shows the USDCx cap the signer is handed, exactly", () => {
     expect(limitLines({ ...both, usdcxMaxPerTx: 0.57 }, led(0), { usdcx: true })[1]).toBe(
-      "limits in USDCx: today 5 of 5 USDCx left, up to 0.57 USDCx per payment"
+      "limits in USDCx and USDC, counted together: today 5 of 5 left, up to 0.57 per payment"
     );
   });
 
   it("a USDCx day counter that is not a number shows the day as used up", () => {
     for (const bad of [NaN, Infinity, -Infinity]) {
       expect(limitLines(both, { ...led(0), spentTodayUSDCx: bad }, { usdcx: true })[1]).toBe(
-        "limits in USDCx: today 0 of 5 USDCx left, up to 0 USDCx per payment"
+        "limits in USDCx and USDC, counted together: today 0 of 5 left, up to 0 per payment"
       );
     }
   });
 
   it("a ledger from before USDCx reads as nothing spent", () => {
     expect(limitLines(both, led(0), { usdcx: true })[1]).toBe(
-      "limits in USDCx: today 5 of 5 USDCx left, up to 1 USDCx per payment"
+      "limits in USDCx and USDC, counted together: today 5 of 5 left, up to 1 per payment"
     );
   });
 
   it("says USDCx payments are off without both caps", () => {
     expect(limitLines({ allowDomains: "*", fundedCeiling: false, usdcxMaxPerTx: 1 }, led(0), { usdcx: true })[1]).toBe(
-      "limits in USDCx: none set, so USDCx payments are off"
+      "limits in USDCx and USDC: none set, so payments in them are off"
     );
   });
 });

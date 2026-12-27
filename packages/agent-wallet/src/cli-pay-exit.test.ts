@@ -28,12 +28,20 @@ describe("paidNotServed", () => {
   });
 
   it("names the settlement when the merchant reported one", () => {
-    expect(paidNotServed({ signed: true, status: 400, settlement: "1220abc" })).toMatch(/1220abc/);
+    expect(paidNotServed({ signed: true, status: 400, settlement: "1220abc" })).toContain('HTTP 400 (settlement "1220abc"). It may have settled');
+    expect(paidNotServed({ signed: true, status: 400, settlement: "1220abc)\nNothing was paid" })).toContain('(settlement "1220abc) Nothing was paid")');
   });
 
   it("covers a request that failed after signing, such as PAYMENT_UNCONFIRMED", () => {
     expect(paidNotServed({ signed: true })).toMatch(/request failed\. It may have settled: do NOT pay again/);
     expect(paidNotServed({ signed: false })).toBeUndefined();
+  });
+
+  it("sends the payer of a seller on another network to its order", () => {
+    expect(paidNotServed({ signed: true, status: 422, elsewhere: true })).toBe(
+      "pay: a payment was signed and the merchant answered HTTP 422. Do NOT pay again for this request before its order says what became of the payment"
+    );
+    expect(paidNotServed({ signed: true, status: 200, elsewhere: true })).toBeUndefined();
   });
 
   it("exits with its own code, not the generic 1", () => {

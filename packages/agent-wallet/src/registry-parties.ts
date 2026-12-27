@@ -43,6 +43,10 @@ export const REGISTRY_TRUSTED_PARTIES_ENV = "CANTON_AGENT_REGISTRY_TRUSTED_PARTI
  *  USDXLR, cETH). It appears on every DA-Utility `TransferFactory_Transfer`. */
 const DA_UTILITY_OPERATOR =
   "auth0_007c6643538f2eadd3e573dd05b9::12205bcc106efa0eaa7f18dc491e5c6f5fb9b0cc68dc110ae66f4ed6467475d7c78e";
+/** Admin of Circle's native USDC on MainNet, as Circle's docs and registry name it
+ *  (developers.circle.com/stablecoins/usdc-contract-addresses). */
+const CIRCLE_USDC_ADMIN =
+  "usdc-admin::1220c1db488129c2daccd3c272d176a80a5b4b06e0079d6c0f2c4068bbba53019b75";
 
 export const KNOWN_REGISTRY_TRUSTED_PARTIES: Readonly<
   Record<string, readonly string[]>
@@ -93,10 +97,14 @@ export const KNOWN_REGISTRY_TRUSTED_PARTIES: Readonly<
       DA_UTILITY_OPERATOR,
       "onrails-provider::12200350ba6e96e3b701c3048b5aa013a8c1c08833e8ebf54339cff581055c29003a",
     ],
+  // USDC (Circle), whose registry is Circle's own. A transfer names no operator;
+  // the other parties in it stand in contracts the admin alone signs, which core
+  // checks. So the admin itself is listed: that is what makes it trusted.
+  [CIRCLE_USDC_ADMIN]: [CIRCLE_USDC_ADMIN],
 };
 
-/** MainNet symbol → {admin, id} for the DA Registry Utility instruments this
- *  wallet knows out of the box (all `decimals: 10`). Canton Coin is NOT here —
+/** MainNet symbol → {admin, id} for the registry instruments this wallet knows
+ *  out of the box. Canton Coin is NOT here —
  *  it is the native Amulet, named by omitting an instrument. Used by `swap` to
  *  resolve `--in USDCx` locally; the fee-ticket path (facilitator /swap) carries
  *  its own resolved instruments, which take precedence on DevNet/other networks. */
@@ -163,7 +171,14 @@ export const KNOWN_INSTRUMENTS: Readonly<
       "rails-csol::1220422e7e9e1ec4a30bd850c92ff5fd1fcac1eddb694aa202ce9b75c5e4f31a0058",
     id: "cSOL",
   },
+  // Circle's own USDC: another token than USDCx, which is backed by USDC that
+  // Circle's xReserve holds on Ethereum.
+  USDC: { admin: CIRCLE_USDC_ADMIN, id: "USDC" },
 };
+
+/** The known tokens `swap` offers. No venue had a USDC pool on 2026-12-23; a
+ *  swap that names USDC still asks the venue, which refuses it for free. */
+export const SWAP_TOKENS: readonly string[] = Object.keys(KNOWN_INSTRUMENTS).filter((s) => s !== "USDC");
 
 /**
  * Resolve a swap leg symbol to a CANONICAL form, distinguishing the three cases a
@@ -172,7 +187,7 @@ export const KNOWN_INSTRUMENTS: Readonly<
  *  - `{ kind: "registry" }`   — a known registry token, with its `instrument`
  *                               ({admin,id}) and canonical `symbol` (correct case).
  *  - `{ kind: "unknown" }`    — anything else. The caller MUST reject this rather
- *                               than fall back to CC, so a typo like `USDC` (for
+ *                               than fall back to CC, so a typo like `USDX` (for
  *                               `USDCx`) can never silently send real Canton Coin.
  *
  * The canonical symbol is what the pool-party name and the Tradecraft quote URL

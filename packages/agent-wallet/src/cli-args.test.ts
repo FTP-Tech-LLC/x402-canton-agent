@@ -12,6 +12,8 @@ import {
   withdrawAmount,
   withdrawArgsError,
   withdrawMemo,
+  payArgsError,
+  payRequest,
   createHint,
   TRANSFER_REASON_KEY,
   preapprovalMode,
@@ -19,6 +21,7 @@ import {
   preapprovalInstrumentId,
   amuletPreapprovalPlan,
 } from "./cli-args.js";
+import { isNothingPaid } from "./cross-chain.js";
 import { KNOWN_INSTRUMENTS, instrumentKey } from "./registry-parties.js";
 import { RelayHttpError, RelayOutcomeUnknownError } from "./relay-client.js";
 
@@ -413,6 +416,51 @@ describe("pay --max / --pay-to", () => {
   });
 });
 
+describe("payArgsError: an ignored limit is no limit", () => {
+  it("refuses an option pay does not know, and a second URL", () => {
+    expect(payArgsError(["https://a", "--limit", "0.01"])).toMatch(/unknown option --limit/);
+    expect(payArgsError(["https://a", "--max-cc=0.01"])).toMatch(/unknown option --max-cc/);
+    expect(payArgsError(["-X", "POST", "https://a"])).toMatch(/unknown option -X/);
+    expect(payArgsError(["https://a", "0.01"])).toMatch(/unexpected argument "0.01"/);
+  });
+
+  it("takes every option pay reads, in both spellings", () => {
+    const all = ["--max", "1", "--asset=USDCx", "--pay-to", "p::1220a", "--method", "PUT", "--header", "a: -b", "--header=c: d", "--data", "-1"];
+    expect(payArgsError([...all, "--relay-url", "http://r", "--network=canton:mainnet", "https://a"])).toBeUndefined();
+    expect(positionals([...all, "https://a"])).toEqual(["https://a"]);
+  });
+});
+
+describe("payRequest", () => {
+  const init = (...args: string[]) => {
+    const r = payRequest([...args, "https://a"]);
+    if (r.kind === "error") throw new Error(r.message);
+    return r.init;
+  };
+
+  it("is a GET, and a POST when there is a body; JSON is sent as JSON", () => {
+    expect(init()).toEqual({ method: "GET", headers: {} });
+    expect(init("--data", '{"q":"x"}')).toEqual({ method: "POST", headers: { "content-type": "application/json" }, body: '{"q":"x"}' });
+    expect(init("--data", "q=x")).toEqual({ method: "POST", headers: {}, body: "q=x" });
+    expect(init("--method", "put", "--data=[1]").method).toBe("PUT");
+  });
+
+  it("sends every header, and leaves a content type alone", () => {
+    expect(init("--header", "X-A: 1:2", "--header=Content-Type: application/ld+json", "--data", "{}").headers).toEqual({
+      "X-A": "1:2",
+      "Content-Type": "application/ld+json",
+    });
+  });
+
+  it("refuses what would be paid for as a wrong request", () => {
+    const why = (...args: string[]) => (payRequest([...args, "https://a"]) as { message?: string }).message;
+    expect(why("--data", "@body.json")).toMatch(/takes the body itself, not a file: --data "\$\(cat body\.json\)"/);
+    expect(why("--data", "--max", "1")).toMatch(/--data was given with no value/);
+    expect(why("--header", "nonsense")).toMatch(/--header takes "<name>: <value>"/);
+    expect(why("--method", "PO ST")).toMatch(/--method takes an HTTP method/);
+  });
+});
+
 describe("preapproval --id for a registry token", () => {
   it("--id wins", () => {
     expect(preapprovalInstrumentId(["--id", "EURx"], KNOWN_INSTRUMENTS.USDCx!.admin)).toBe("EURx");
@@ -458,6 +506,18 @@ describe("relayUnreachable: the reachability hint is for a relay that never answ
     const wrapped = new Error("pay failed", { cause: unconfirmed });
     expect(relayUnreachable(wrapped, `${wrapped.message} ${reset.message}`)).toBe(false);
     expect(relayUnreachable(reset, reset.message)).toBe(true);
+  });
+
+  it("a 402 this wallet cannot pay does not get it: the relay had no part in it", () => {
+    const down = new TypeError("fetch failed");
+    const refused = Object.assign(new Error("the service cannot be reached. Nothing was charged", { cause: down }), {
+      code: "NO_ACCEPTABLE_SCHEME",
+    });
+    expect(relayUnreachable(refused, `${refused.message} ${down.message}`)).toBe(false);
+    expect(isNothingPaid(refused)).toBe(true);
+    for (const other of [down, Object.assign(new Error("x"), { code: "PAYMENT_UNCONFIRMED" }), undefined, null, "x"]) {
+      expect(isNothingPaid(other)).toBe(false);
+    }
   });
 
   it("walks a looping cause chain a bounded number of steps", () => {

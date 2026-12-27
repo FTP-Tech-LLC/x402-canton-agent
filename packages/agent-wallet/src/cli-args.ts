@@ -6,12 +6,15 @@
  * `process.exit`). `cli.ts` composes these with its env + `fail()`.
  */
 
+import { quoted } from "@ftptech/x402-canton-client";
 import {
   envTrustedRegistryAdmins,
   instrumentKey,
   KNOWN_INSTRUMENTS,
   resolveSwapSymbol,
 } from "./registry-parties.js";
+import { isNothingPaid } from "./cross-chain.js";
+import { withJsonContentType } from "./pay.js";
 import { RelayHttpError, isOutcomeUnknownError } from "./relay-client.js";
 
 export const DEFAULT_NETWORK = "canton:testnet";
@@ -51,6 +54,10 @@ export const VALUE_FLAGS: ReadonlySet<string> = new Set([
   // pay: spend ceiling and payee pin.
   "--max",
   "--pay-to",
+  // pay: the request to send.
+  "--method",
+  "--header",
+  "--data",
   // tc: Tradecraft queued mode.
   "--pair",
   "--fund",
@@ -144,6 +151,7 @@ export function positionals(args: readonly string[]): string[] {
       i += 1; // skip this flag's value
       continue;
     }
+    if (a.includes("=") && VALUE_FLAGS.has(a.slice(0, a.indexOf("=")))) continue; // --max=5
     out.push(a);
   }
   return out;
@@ -188,9 +196,9 @@ export const MISSING_RELAY_HELP =
 /** Whether a failure gets the "could not reach the relay" hint. Not for an
  *  answer the relay sent (its body can say "fetch failed" about its own hop),
  *  nor for a submission or payment that may have landed: a re-run could send
- *  it twice. */
+ *  it twice. Nor for a 402 this wallet cannot pay: the relay had no part in it. */
 export function relayUnreachable(err: unknown, text: string): boolean {
-  if (err instanceof RelayHttpError || isOutcomeUnknownError(err) || isPaymentUnconfirmed(err)) {
+  if (err instanceof RelayHttpError || isOutcomeUnknownError(err) || isPaymentUnconfirmed(err) || isNothingPaid(err)) {
     return false;
   }
   return /fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|UND_ERR/i.test(text);
@@ -217,6 +225,18 @@ const WITHDRAW_FLAGS: ReadonlySet<string> = new Set([
   "--relay-url",
 ]);
 
+/** Every option `pay` reads. All take a value. */
+const PAY_FLAGS: ReadonlySet<string> = new Set([
+  "--max",
+  "--asset",
+  "--pay-to",
+  "--method",
+  "--header",
+  "--data",
+  "--relay-url",
+  "--network",
+]);
+
 /** Refusal for the first argument `withdraw` would ignore: a dropped amount
  *  (`withdraw --to x 5`, `--amt 5`) would send the FULL balance. */
 export function withdrawArgsError(args: readonly string[]): string | undefined {
@@ -236,6 +256,49 @@ export function withdrawArgsError(args: readonly string[]): string | undefined {
     );
   }
   return undefined;
+}
+
+/** Refusal for what `pay` would ignore: with `pay <url> --limit 0.01` it would pay whatever the 402 asks. */
+export function payArgsError(args: readonly string[]): string | undefined {
+  let urls = 0;
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i] as string;
+    const name = a.startsWith("-") ? (a.split("=")[0] as string) : undefined;
+    if (name === undefined) {
+      if ((urls += 1) > 1) return `pay: unexpected argument ${JSON.stringify(a)}. Refusing: pay takes one URL.`;
+    } else if (!PAY_FLAGS.has(name)) {
+      return `pay: unknown option ${name}. Refusing: pay takes ${[...PAY_FLAGS].join(", ")} and one URL.`;
+    } else if (!a.includes("=")) i += 1; // skip this flag's value
+  }
+  return undefined;
+}
+
+/** The request `pay` sends: `--method`, any number of `--header "<name>: <value>"`, `--data <body>`. */
+export function payRequest(
+  args: readonly string[]
+): { kind: "request"; init: { method: string; headers: Record<string, string>; body?: string } } | { kind: "error"; message: string } {
+  const bad = (message: string) => ({ kind: "error" as const, message: `pay ${message}` });
+  const headers: Record<string, string> = {};
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i] as string;
+    if (a !== "--header" && !a.startsWith("--header=")) {
+      if (VALUE_FLAGS.has(a)) i += 1;
+      continue;
+    }
+    const raw = a === "--header" ? args[(i += 1)] : a.slice("--header=".length);
+    const m = /^([!#$%&'*+.^_`|~0-9A-Za-z-]+):\s*(.*)$/.exec(raw ?? "");
+    if (!m) return bad(`--header takes "<name>: <value>" (got ${JSON.stringify(raw ?? "")})`);
+    headers[m[1] as string] = m[2] as string;
+  }
+  const body = flag(args, "--data");
+  if (flagPresent(args, "--data") && (body === undefined || body.startsWith("--"))) return bad("--data was given with no value");
+  if (body?.startsWith("@")) return bad(`--data takes the body itself, not a file: --data "$(cat ${body.slice(1)})"`);
+  const method = flag(args, "--method") ?? (body === undefined ? "GET" : "POST");
+  if (!/^[A-Za-z]+$/.test(method)) return bad(`--method takes an HTTP method (got ${JSON.stringify(method)})`);
+  return {
+    kind: "request",
+    init: { method: method.toUpperCase(), headers: withJsonContentType(headers, body) ?? {}, ...(body === undefined ? {} : { body }) },
+  };
 }
 
 /** Splice's transfer reason key. Exchanges read a deposit tag or memo from it. */
@@ -389,14 +452,18 @@ export function paidNotServed(o: {
   signed: boolean;
   status?: number;
   settlement?: string;
+  /** The seller is paid on another network: the order, named before this line, says what became of it. */
+  elsewhere?: boolean;
 }): string | undefined {
   if (!o.signed) return undefined;
   if (o.status !== undefined && o.status >= 200 && o.status < 300) return undefined;
   return (
     `pay: a payment was signed and ` +
     (o.status !== undefined ? `the merchant answered HTTP ${o.status}` : `the request failed`) +
-    (o.settlement ? ` (settlement ${o.settlement})` : "") +
-    `. It may have settled: do NOT pay again for this request; check: canton-agent-wallet balance`
+    (o.settlement ? ` (settlement ${quoted(o.settlement)})` : "") +
+    (o.elsewhere
+      ? `. Do NOT pay again for this request before its order says what became of the payment`
+      : `. It may have settled: do NOT pay again for this request; check: canton-agent-wallet balance`)
   );
 }
 

@@ -45,7 +45,7 @@ export function holdingsLines(h: HoldingsResult): string[] {
 /** What is left today and the most one payment may cost, from the same numbers
  *  `pay` hands the signer. That cap holds per signed payment, and a pay call
  *  without max_cc can make more than one, so the line says what caps a call.
- *  With `usdcx`, a second line for the USDCx budget. */
+ *  With `usdcx`, a second line for the budget in USDCx and USDC. */
 export function limitLines(policy: SpendPolicy, led: PolicyLedger, opts: { usdcx?: boolean } = {}): string[] {
   const day =
     policy.dailyCap === undefined
@@ -57,17 +57,17 @@ export function limitLines(policy: SpendPolicy, led: PolicyLedger, opts: { usdcx
   return opts.usdcx ? [cc, usdcxLimitLine(policy, led)] : [cc];
 }
 
-/** The USDCx budget: its own day and its own per-payment cap, from the same
- *  numbers `pay` hands the signer for a USDCx payment (one per pay call). */
+/** The budget USDCx and USDC share: its own day and its own per-payment cap, from
+ *  the same numbers `pay` hands the signer for such a payment (one per pay call). */
 export function usdcxLimitLine(policy: SpendPolicy, led: PolicyLedger): string {
   const ceiling = usdcxPayCeiling(policy, led);
   if (ceiling === undefined || policy.usdcxDailyCap === undefined) {
-    return "limits in USDCx: none set, so USDCx payments are off";
+    return "limits in USDCx and USDC: none set, so payments in them are off";
   }
   // A counter that is not a number reads as the day used up, as in pay.
   const left = Math.max(0, policy.usdcxDailyCap - usdcxSpentToday(led));
   return (
-    `limits in USDCx: today ${capDecimal10(left, policy.usdcxDailyCap)} of ${policy.usdcxDailyCap} USDCx left, ` +
-    `up to ${capDecimal10(ceiling, policy.usdcxDailyCap)} USDCx per payment`
+    `limits in USDCx and USDC, counted together: today ${capDecimal10(left, policy.usdcxDailyCap)} of ${policy.usdcxDailyCap} left, ` +
+    `up to ${capDecimal10(ceiling, policy.usdcxDailyCap)} per payment`
   );
 }

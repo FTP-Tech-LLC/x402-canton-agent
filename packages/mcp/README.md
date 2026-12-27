@@ -35,7 +35,7 @@ Set at launch, checked before anything is signed. The agent cannot change it.
 | --- | --- |
 | `get_address`, `get_balance`, `request_funding`, `get_guide`, `find_paid_apis`, `swap_quote` | no |
 | `claim` | inbound only |
-| `pay({ url, method?, headers?, body?, max_cc?, asset? })` | yes |
+| `pay({ url, method?, headers?, body?, max_cc?, asset?, max_usdcx? })` | yes |
 | `withdraw({ to, amount? })` | yes |
 | `swap({ in, out, amount, venue?, slippage?, direct?, wait? })` | yes, to a pinned venue |
 | `tradecraft_queued_*` | yes, into a Tradecraft allocation |
@@ -50,7 +50,7 @@ In your MCP client, auto-allow the tools that move no money. Require approval fo
   CANTON_AGENT_HOME=~/.canton-x402-mcp/myagent npx @ftptech/canton-agent-wallet export
   ```
 - `get_balance` is the truth. The Lighthouse check after a payment is advisory: it can say "unverified" for a settled one.
-- `pay` with `asset: "USDCx"` runs only when both `--usdcx-max-per-tx` and `--usdcx-daily-cap` are set. The CC caps never apply to it.
+- `pay` with `asset: "USDCx"` or `"USDC"` runs only when both `--usdcx-max-per-tx` and `--usdcx-daily-cap` are set. The two are different tokens and share these caps. The CC caps never apply to them.
 
 ## Docs
 

@@ -33,6 +33,7 @@ import {
   type CantonNetwork,
 } from "@ftptech/x402-canton-core";
 import type { CantonSigner } from "./signer.js";
+import { quoted } from "./quoted.js";
 import { ExactCantonScheme, SchemeMethodMismatchError } from "./scheme.js";
 
 /** Which on-ledger transfer methods a given signer can actually produce. */
@@ -73,19 +74,29 @@ export interface WrapFetchOptions {
    *  anything is signed, and each URL of the same origin the paid request is
    *  redirected to. Throw to refuse. */
   checkPaymentUrl?: (url: string) => void | Promise<void>;
+  /** Called when the 402 offers nothing this signer can pay. The x402 payment
+   *  payload it returns is sent like one the signer signed; undefined refuses
+   *  the 402 as without this option. `signal` is the caller's. */
+  payElsewhere?: (
+    required: X402PaymentRequired,
+    signal: AbortSignal | null | undefined
+  ) => Promise<object | undefined>;
 }
 
 export class X402PaymentError extends Error {
   /** Where the merchant redirected the paid request, when that was another origin. */
   readonly location?: string;
+  /** With PAYMENT_REJECTED: what the 402 says of the payment, as it was sent. */
+  readonly reason?: string;
   constructor(
     message: string,
     public readonly code: X402PaymentErrorCode,
-    options?: { cause?: unknown; location?: string }
+    options?: { cause?: unknown; location?: string; reason?: string | undefined }
   ) {
     super(message, options);
     this.name = "X402PaymentError";
     if (options?.location !== undefined) this.location = options.location;
+    if (options?.reason !== undefined) this.reason = options.reason;
   }
 }
 
@@ -119,9 +130,10 @@ export type X402PaymentErrorCode =
    * The merchant's EDGE (a reverse proxy in front of them) refused the paid
    * retry because the payment header exceeded its buffer — the merchant never
    * saw the request and nothing settled; the signed transaction expires on its
-   * own. A real inline payment header is ~8–10 KiB and the scheme's transport
-   * guidance requires servers to accept at least 16 KiB end to end, so the fix
-   * is the merchant's proxy configuration, not the payer's code.
+   * own. A real inline payment header is ~8–10 KiB (~22 KiB in Circle's USDC) and
+   * the scheme's transport guidance requires servers to accept at least 16 KiB
+   * end to end, so the fix is the merchant's proxy configuration, not the
+   * payer's code.
    */
   | "MERCHANT_HEADER_LIMIT";
 
@@ -195,33 +207,43 @@ export function wrapFetchWithCantonPayment(
     }
 
     const candidates = required.accepts.filter((a) => {
-      if (a.scheme !== "exact") return false;
+      if (a?.scheme !== "exact") return false;
       if (options.networkFilter && !options.networkFilter(a.network)) return false;
       return true;
     });
-    if (candidates.length === 0) {
-      throw new X402PaymentError(
-        "no exact entry in 402 accepts[] (or networkFilter excluded all)",
-        "NO_ACCEPTABLE_SCHEME"
-      );
-    }
 
     // Narrow to entries whose assetTransferMethod THIS signer can actually
     // produce. The only method is transfer-factory; a wallet that cannot produce
     // it (no signTransferFactory) gets a clear, named mismatch error instead of a
     // cryptic downstream failure rather than blindly taking accepts[0] and failing.
     const methods = signerMethods(signer);
-    const compatible = candidates.filter((a) => methods.has(a.extra.assetTransferMethod ?? ""));
-    if (compatible.length === 0) {
+    const compatible = candidates.filter((a) => methods.has(a.extra?.assetTransferMethod ?? ""));
+    const elsewhere = compatible.length === 0 ? await options.payElsewhere?.(required, signal) : undefined;
+    if (compatible.length === 0 && elsewhere === undefined) {
+      if (candidates.length === 0) {
+        throw new X402PaymentError(
+          "no exact entry in 402 accepts[] (or networkFilter excluded all)",
+          "NO_ACCEPTABLE_SCHEME"
+        );
+      }
+      const onCanton = (a: PaymentRequirements): boolean => String(a?.network).startsWith("canton:");
+      if (!candidates.some(onCanton)) {
+        const others = [...new Set(candidates.map((a) => String(a.network)))].filter((n) => CAIP2.test(n)).slice(0, 5);
+        throw new X402PaymentError(
+          `this seller takes no ${required.accepts.some(onCanton) ? '"exact" ' : ""}payment on Canton${others.length > 0 ? `, only on ${others.join(", ")}` : ""}. Nothing was paid`,
+          "NO_ACCEPTABLE_SCHEME"
+        );
+      }
       const required_ = [
-        ...new Set(candidates.map((a) => a.extra.assetTransferMethod ?? "(none)")),
+        ...new Set(candidates.map((a) => a.extra?.assetTransferMethod ?? "(none)")),
       ].join(", ");
       const supported = [...methods].join(", ") || "(none)";
       throw new SchemeMethodMismatchError(required_, supported);
     }
 
-    const chosen =
-      options.selectRequirements?.(compatible) ?? (compatible[0] as PaymentRequirements);
+    const chosen = elsewhere
+      ? undefined
+      : (options.selectRequirements?.(compatible) ?? compatible[0]);
 
     // Only building the payment is retried. Once it is signed, a 402 never
     // re-pays: the merchant writes that 402 and may already have settled.
@@ -274,7 +296,8 @@ export function wrapFetchWithCantonPayment(
       // same bounded budget (with the same backoff) instead.
       let envelope;
       try {
-        envelope = await scheme.createPaymentPayload(chosen, required.resource);
+        envelope =
+          elsewhere ?? (await scheme.createPaymentPayload(chosen as PaymentRequirements, required.resource));
       } catch (err) {
         if (attempt >= maxRetries || !isTransientNetworkError(err)) throw err;
         await sleep(Math.min(baseMs * 2 ** attempt, capMs));
@@ -333,7 +356,7 @@ export function wrapFetchWithCantonPayment(
             throw new X402PaymentError(
               `the merchant answered the paid request with HTTP ${resp.status} to ${target.href}, another origin, ` +
                 `and this client does not send the payment there` +
-                (settled !== undefined ? ` (it reported the settlement ${settled})` : "") +
+                (settled !== undefined ? ` (it reported the settlement ${quoted(settled)})` : "") +
                 `. The payment may already have settled on-ledger, so this client will NOT pay again. Check the ` +
                 `payer's balance / the merchant's receipt; what was paid for may be at that URL`,
               "PAYMENT_UNCONFIRMED",
@@ -390,7 +413,7 @@ export function wrapFetchWithCantonPayment(
         throw unconfirmed(
           `the merchant answered HTTP ${resp.status} to the paid request` +
             (resent > 0 ? `, also after re-sending the same payment ${resent === 1 ? "once" : `${resent} times`}` : "") +
-            (settled !== undefined ? ` (it reported the settlement ${settled})` : "")
+            (settled !== undefined ? ` (it reported the settlement ${quoted(settled)})` : "")
         );
       }
       if (resp.status !== 402) {
@@ -407,7 +430,7 @@ export function wrapFetchWithCantonPayment(
       if (resent > 0) {
         throw unconfirmed(
           `the merchant answered HTTP ${firstStatus} to the paid request and 402` +
-            `${reason ? ` (${reason})` : ""} to the same payment re-sent`
+            `${reason ? ` (${quoted(reason)})` : ""} to the same payment re-sent`
         );
       }
       if (reason !== undefined && STOP_ON_FIRST.has(reason)) {
@@ -419,9 +442,10 @@ export function wrapFetchWithCantonPayment(
         );
       }
       throw new X402PaymentError(
-        `payment returned 402 after it was signed${reason ? ` (${reason})` : ""}; ` +
+        `the seller answered the signed payment with 402${reason ? ` and says ${quoted(reason)}` : ""}; ` +
           `this client will not pay again for this request`,
-        "PAYMENT_REJECTED"
+        "PAYMENT_REJECTED",
+        { reason }
       );
     }
   };
@@ -463,10 +487,10 @@ function isTransientNetworkError(err: unknown): boolean {
  * A 431, or nginx's stock 400 page ("Request Header Or Cookie Too Large"), in
  * reply to the PAID retry is an edge in front of the merchant refusing the
  * payment header — not an x402 answer, and not a merchant decision. A real
- * inline payment header is ~8–10 KiB and the scheme's transport guidance
- * requires servers to accept at least 16 KiB end to end, so name the fix
- * instead of handing the caller an opaque error page. The fingerprint is
- * deliberately tight: a merchant's OWN 400 (bad request body, etc.) carries
+ * inline payment header is ~8–10 KiB (~22 KiB in Circle's USDC) and the
+ * scheme's transport guidance requires servers to accept at least 16 KiB end to
+ * end, so name the fix instead of handing the caller an opaque error page. The
+ * fingerprint is deliberately tight: a merchant's OWN 400 (bad request body, etc.) carries
  * neither the 431 status nor nginx's exact phrase and passes through
  * untouched. The response body is read from a clone, so the caller's stream
  * stays intact on the pass-through path. Money-safety: the signed payment
@@ -505,13 +529,16 @@ async function throwIfEdgeRejectedPaymentHeader(
     `the merchant's edge rejected the ${sentHeaderBytes}-byte payment header before the ` +
       `merchant ever saw it (HTTP ${resp.status}` +
       (resp.status === 400 ? `, "Request Header Or Cookie Too Large"` : "") +
-      `). An x402 server must accept a payment header of at least 16 KiB end to end — ` +
-      `on nginx: large_client_header_buffers 4 16k; — on a Node origin: ` +
+      `). An x402 server must accept a payment header of at least 16 KiB end to end, and ` +
+      `32 KiB for a payment in Circle's USDC — ` +
+      `on nginx: large_client_header_buffers 4 32k; — on a Node origin: ` +
       `--max-http-header-size=32768. The signed payment never reached the merchant, so ` +
       `nothing settled; it expires on its own.`,
     "MERCHANT_HEADER_LIMIT"
   );
 }
+
+const CAIP2 = /^[-a-z0-9]{3,8}:[-_a-zA-Z0-9]{1,32}$/;
 
 /** Default `paidResends`: re-sends of the SAME signed payment after the paid
  *  request is answered 5xx, spaced by the payment backoff (3 s, then 6 s). */
@@ -652,12 +679,12 @@ export function peekChosenRequirement(
   }
   if (!required || !Array.isArray(required.accepts)) return undefined;
   const candidates = required.accepts.filter((a) => {
-    if (a.scheme !== "exact") return false;
+    if (a?.scheme !== "exact") return false;
     if (options.networkFilter && !options.networkFilter(a.network)) return false;
     return true;
   });
   const methods = signerMethods(signer);
-  const compatible = candidates.filter((a) => methods.has(a.extra.assetTransferMethod ?? ""));
+  const compatible = candidates.filter((a) => methods.has(a.extra?.assetTransferMethod ?? ""));
   if (compatible.length === 0) return undefined;
   return options.selectRequirements?.(compatible) ?? compatible[0];
 }

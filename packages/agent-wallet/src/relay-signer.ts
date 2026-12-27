@@ -15,7 +15,7 @@
  * the agent's funds, and verify-before-sign + hash-binding keep the self-custody
  * guarantee.
  */
-import type { CantonSigner } from "@ftptech/x402-canton-client";
+import { quotedId, type CantonSigner } from "@ftptech/x402-canton-client";
 import { RelayClient } from "./relay-client.js";
 import { readSignerFromWallet } from "./keys.js";
 import {
@@ -133,7 +133,7 @@ export function makeRelaySigner(
   } = {}
 ): CantonSigner {
   const relay = new RelayClient({ relayUrl: wallet.relayUrl, apiKey: opts.apiKey, readSigner: readSignerFromWallet(wallet) });
-  // Default to the env-resolved binding: the REAL conformant V2 hash recompute
+  // Default to the env-resolved binding: the REAL conformant hash recompute
   // (canton-hash.ts) unless the operator explicitly sets the
   // CANTON_AGENT_TRUST_RELAY_HASH escape hatch. A programmatic caller may pass a
   // different `recomputeHash` instead.
@@ -162,7 +162,7 @@ export function makeRelaySigner(
   ): void => {
     if (opts.expectedPayTo !== undefined && to !== opts.expectedPayTo) {
       throw new Error(
-        `refusing to sign: payee ${to} does not match the expected payTo ` +
+        `refusing to sign: payee ${quotedId(to)} does not match the expected payTo ` +
           `${opts.expectedPayTo} (a merchant cannot redirect this payment)`
       );
     }
@@ -178,7 +178,7 @@ export function makeRelaySigner(
       ) {
         throw new Error(
           `refusing to sign: this wallet is not configured to spend ` +
-            `${instrumentKey(registryInstrument.admin, registryInstrument.id)}. ` +
+            `${quotedId(instrumentKey(registryInstrument.admin, registryInstrument.id))}. ` +
             `Trusting a registry lets us VERIFY its transfers; spending it is a ` +
             `separate opt-in (payableInstruments / ${"CANTON_AGENT_PAYABLE_INSTRUMENTS"}).`
         );
@@ -247,8 +247,8 @@ export function makeRelaySigner(
       }
       if (want > cap) {
         throw new Error(
-          `refusing to sign: payment amount ${amount} exceeds the max ` +
-            `payment value ${capRaw} (the merchant over-quoted)`
+          `refusing to sign: payment amount ${amount.includes(".") ? amount.replace(/\.?0+$/, "") : amount} exceeds the max payment value ` +
+            `${capRaw} ${registryInstrument?.id ?? "CC"}. Nothing was paid`
         );
       }
     }

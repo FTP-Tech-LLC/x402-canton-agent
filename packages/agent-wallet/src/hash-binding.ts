@@ -6,7 +6,7 @@
  * SECURITY DEFAULT: REAL cryptographic binding. With no configuration, the
  * default now recomputes the prepared-transaction hash from the bytes the agent
  * validated, EXACTLY as the Canton participant does on `execute`
- * (HASHING_SCHEME_VERSION_V2 via `@canton-network/core-tx-visualizer`), and
+ * (HASHING_SCHEME_VERSION_V2, or V3 for Circle's USDC), and
  * `assertHashBinding` signs the RECOMPUTED value only if it equals the relay
  * `hash` — refusing otherwise. This satisfies the Canton Ledger API requirement:
  * "clients MUST recompute the hash from the raw transaction if the preparing
@@ -41,7 +41,7 @@ function envSaysTrustRelayHash(env: NodeJS.ProcessEnv): boolean {
  * Build the default `HashBindingOptions` for the CLI/autopay paths from the
  * environment. Returns `{ trustRelayHash: true }` ONLY when the operator has
  * explicitly opted into the dangerous escape hatch; otherwise returns the REAL
- * binding `{ recomputeHash }` (the conformant V2 recompute), which makes
+ * binding `{ recomputeHash }` (the conformant recompute), which makes
  * `assertHashBinding` sign the recomputed hash and refuse on any mismatch.
  */
 export function resolveHashBinding(

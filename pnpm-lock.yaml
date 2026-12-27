@@ -36,11 +36,11 @@ importers:
         specifier: workspace:^
         version: link:../client
       '@ftptech/x402-canton-core':
-        specifier: ^1.10.1
-        version: 1.10.1
+        specifier: ^1.12.0
+        version: 1.12.0
       '@ftptech/x402-canton-ledger':
-        specifier: ^0.6.8
-        version: 0.6.8
+        specifier: ^0.6.10
+        version: 0.6.10
       undici:
         specifier: ^7.30.5
         version: 7.30.5
@@ -48,11 +48,11 @@ importers:
   packages/client:
     dependencies:
       '@ftptech/x402-canton-core':
-        specifier: ^1.10.1
-        version: 1.10.1
+        specifier: ^1.12.0
+        version: 1.12.0
       '@ftptech/x402-canton-ledger':
-        specifier: ^0.6.8
-        version: 0.6.8
+        specifier: ^0.6.10
+        version: 0.6.10
 
   packages/mcp:
     dependencies:
@@ -60,8 +60,8 @@ importers:
         specifier: workspace:^
         version: link:../agent-wallet
       '@ftptech/x402-canton-core':
-        specifier: ^1.10.1
-        version: 1.10.1
+        specifier: ^1.12.0
+        version: 1.12.0
       '@modelcontextprotocol/sdk':
         specifier: ^1.32.2
         version: 1.32.2(zod@3.25.76)
@@ -80,8 +80,14 @@ importers:
 
 packages:
 
+  '@canton-network/core-ledger-proto@1.21.0':
+    resolution: {integrity: sha512-FrqCBDU8YEZ6V+7eXhgmIJwiWzUxZu3e8oHr5uEI6HsKe8D6l0ZptNgOigyyXgYxpXU+/qDZPfPhMK5zxVv6Gw==}
+
   '@canton-network/core-ledger-proto@1.4.0':
     resolution: {integrity: sha512-Y804Z+7xMUqGSdKttG4uVOYmki/Zc/svwDUQ0hR74tavDoTXodi25rM3SbdodY1/86MlKrBlMgUohMQMV2O9iA==}
+
+  '@canton-network/core-tx-hashing@2.2.0':
+    resolution: {integrity: sha512-f54QR8aNFBsPLXsO8h24rgZOFek4SPgREltvkJksxvYeRZuiqABVs7P9r+dvkv6kZyQUdEPdt37f8T4Cb4cT0A==}
 
   '@canton-network/core-tx-visualizer@1.4.0':
     resolution: {integrity: sha512-cZomJKN2ZxwoLhUrmGJcBELI9uM/bRZkEp40zU79gML7L+TjV6+8M2axs3XGBzdL6Jo9B5Of5p+NJLQK+FxDpg==}
@@ -262,11 +268,11 @@ packages:
     resolution: {integrity: sha512-43/qtrDUokr7LJqoF2c3+RInu/t4zfrpYdoSDfYyhg52rwLV6TnOvdG4fXm7IkSB3wErkcmJS9iEhjVtOSEjjA==}
     engines: {node: ^18.18.0 || ^20.9.0 || >=21.1.0}
 
-  '@ftptech/x402-canton-core@1.10.1':
-    resolution: {integrity: sha512-uTB5lx6spDysO1bC8K8r/qwUS9S0//KnPK51c6N0zzbm0yUHEsVoaoUXWPqYdqPgl9Tb3/FL+Ys1UPA4uqpEWA==}
+  '@ftptech/x402-canton-core@1.12.0':
+    resolution: {integrity: sha512-72e2yGCQz8tsyRqH6u5BwC069Vy8kEnU7xr1/UyVm7uc9P160tFOk9GwCicTnwGuSY2tzJz5AVx/Me1RDLpz3w==}
 
-  '@ftptech/x402-canton-ledger@0.6.8':
-    resolution: {integrity: sha512-OBKw9UseB43kCTu51AIbc/Gq86/e9FUmqxgPkxBpWdLXUnGU2da/hzdup3gYc277M/CyN5heKa+N0orzac3CIQ==}
+  '@ftptech/x402-canton-ledger@0.6.10':
+    resolution: {integrity: sha512-QqlpGnWpyXQJdDKynBhc7mt/mn8LWlAlsL7oBDBjSKY32bdAPv/BfbL4i5BLtalV+dTF+uzeMyLJ99yk2hXD6Q==}
 
   '@grpc/grpc-js@1.14.7':
     resolution: {integrity: sha512-W4W/fcBMGRVtG6dW2c7cw2mnpS3hvbBd+oQXjh2iYFTZDk1JJmcNqkM5KSaPubQpamlUUurrlb7G1s9NJeERmQ==}
@@ -1490,10 +1496,19 @@ packages:
 
 snapshots:
 
+  '@canton-network/core-ledger-proto@1.21.0':
+    dependencies:
+      '@protobuf-ts/runtime': 2.11.1
+      '@protobuf-ts/runtime-rpc': 2.11.1
+
   '@canton-network/core-ledger-proto@1.4.0':
     dependencies:
       '@protobuf-ts/runtime': 2.11.1
       '@protobuf-ts/runtime-rpc': 2.11.1
+
+  '@canton-network/core-tx-hashing@2.2.0':
+    dependencies:
+      '@canton-network/core-ledger-proto': 1.21.0
 
   '@canton-network/core-tx-visualizer@1.4.0':
     dependencies:
@@ -1616,10 +1631,12 @@ snapshots:
       '@eslint/core': 0.17.0
       levn: 0.4.1
 
-  '@ftptech/x402-canton-core@1.10.1': {}
+  '@ftptech/x402-canton-core@1.12.0': {}
 
-  '@ftptech/x402-canton-ledger@0.6.8':
+  '@ftptech/x402-canton-ledger@0.6.10':
     dependencies:
+      '@canton-network/core-ledger-proto': 1.21.0
+      '@canton-network/core-tx-hashing': 2.2.0
       '@canton-network/core-tx-visualizer': 1.4.0
 
   '@grpc/grpc-js@1.14.7':

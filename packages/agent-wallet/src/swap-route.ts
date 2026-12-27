@@ -12,7 +12,7 @@
  * endpoint's ticket fee, on the non-direct path, through the `payingFetch` the
  * caller supplies (and bounds).
  */
-import { resolveSwapSymbol, KNOWN_INSTRUMENTS } from "./registry-parties.js";
+import { resolveSwapSymbol, SWAP_TOKENS } from "./registry-parties.js";
 import {
   assertTradecraftPoolInstruments,
   buildLocalTicket,
@@ -83,7 +83,7 @@ export interface SwapIntent {
 /**
  * Resolve each leg to a CANONICAL symbol, and FAIL CLOSED on an unrecognized one.
  * Without this an unknown symbol would fall back to native Canton Coin, so a typo
- * like `USDC` (for USDCx) would silently send real CC to a `tc-swp_USDC-…` pool.
+ * like `USDX` (for USDCx) would silently send real CC to a `tc-swp_USDX-…` pool.
  * The canonical casing also targets the real `USDCx` pool, not a case-mismatched
  * non-existent one. `labels` name the two inputs in the error the way the caller
  * spells them (`--in` for the CLI, `in` for a tool argument).
@@ -102,7 +102,7 @@ export function resolveSwapIntent(
     if (leg.kind === "unknown") {
       throw new Error(
         `swap: ${label} ${JSON.stringify(sym)} is not a known instrument. ` +
-          `Use CC or one of: ${Object.keys(KNOWN_INSTRUMENTS).join(", ")} ` +
+          `Use CC or one of: ${SWAP_TOKENS.join(", ")} ` +
           `(add others via CANTON_AGENT_REGISTRY_TRUSTED_PARTIES + code).`
       );
     }

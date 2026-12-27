@@ -9,6 +9,7 @@ export * from "./tx.js";
 export * from "./merge.js";
 export * from "./withdraw.js";
 export * from "./pay.js";
+export * from "./cross-chain.js";
 // The home-directory mutex: the local MCP queues its money moves with it.
 export { withHomeLock, type PayLockOpts } from "./pay-lock.js";
 export * from "./hash-binding.js";

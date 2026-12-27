@@ -8,7 +8,7 @@ import { saveWallet } from "./store.js";
 import { generateAgentKey } from "./keys.js";
 // Faithful honest prepared transfer-tx so verify-before-sign passes (real field
 // numbers — see _prepared-fixture).
-import { buildHonest } from "./_prepared-fixture.js";
+import { buildHonest, paymentTail } from "./_prepared-fixture.js";
 
 /** Deterministic stand-in for Canton's V2 hash (see verify-prepared.ts). */
 function RECOMPUTE(b64: string): string {
@@ -33,7 +33,7 @@ const RESOURCE = "https://api.example.com/data";
 function preparedTransfer(receiver: string, amount: string): string {
   return buildHonest(
     { sender: PARTY, receiver, amount },
-    { admin: DSO, id: "Amulet" }
+    { admin: DSO, id: "Amulet", tail: paymentTail() }
   );
 }
 

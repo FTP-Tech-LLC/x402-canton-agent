@@ -6,7 +6,7 @@ import { generateAgentKey, verifyHashB64 } from "./keys.js";
 import { PreparedTransferMismatchError, type HashBindingOptions } from "./verify-prepared.js";
 import type { AgentWallet } from "./store.js";
 // Faithful Canton PreparedTransaction builder (real Ledger API field numbers).
-import { buildPrepared, buildPreparedAccept, transferTail } from "./_prepared-fixture.js";
+import { buildPrepared, buildPreparedAccept, paymentTail, transferTail } from "./_prepared-fixture.js";
 
 /** Deterministic stand-in for Canton's V2 hash (plain sha256 of the bytes).
  *  Lets these tests exercise the real recompute-and-compare BINDING; the
@@ -379,6 +379,7 @@ describe("payViaTransferFactory — inline carriage", () => {
     id: "Amulet",
     // The DSO is pinned: its factory must be among the input contracts.
     rootInput: [DSO],
+    transferExtra: transferTail(paymentTail()),
   });
   const HASH = createHash("sha256").update(PREPARED).digest("base64");
   /** The same transfer rooted on a registry factory, as a registry token's is. */
@@ -391,6 +392,7 @@ describe("payViaTransferFactory — inline carriage", () => {
     templateId: "Utility.Registry.App.V0.Model.TransferPreapproval:TransferPreapproval",
     // No DSO factory among the inputs: a registry token named "Amulet" is
     // still not Canton Coin, so the DSO root pin does not apply to it.
+    transferExtra: transferTail(paymentTail()),
   });
 
   function harness(prepared = PREPARED) {

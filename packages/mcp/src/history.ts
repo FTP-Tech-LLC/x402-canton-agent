@@ -37,7 +37,7 @@ function historyNote(row: HistoryRow): string | undefined {
   if (row.kind === "pay") {
     const http = /\(HTTP (\d{3})\)/.exec(row.detail);
     if (http) return `HTTP ${http[1]}`;
-    return /\(failed after paying\)/.test(row.detail) ? "failed after paying" : undefined;
+    return /\((failed after paying|refused, nothing charged)\)/.exec(row.detail)?.[1];
   }
   const d = row.detail.replace(/\s+/g, " ").trim();
   if (d === "") return undefined;

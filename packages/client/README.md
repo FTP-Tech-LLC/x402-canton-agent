@@ -59,7 +59,7 @@ Failures throw `X402PaymentError` with a stable `code`:
 
 - `PAYMENT_UNCONFIRMED`: the payment was signed and may have settled (the request failed in transit, the settle was not confirmed, 5xx kept coming, or the merchant redirected the paid request to another origin). Never pay again on it; check the balance or the merchant's receipt first. For a redirect to another origin the payment is not sent there, and the error's `location` names that URL.
 - `PAYMENT_REJECTED`: the merchant refused the signed payment with a 402. The client does not pay again. A 402 whose reason says the payment may have gone through (`settlement_pending`, `invalid_exact_canton_execute_failed`, `invalid_exact_canton_payment_already_settled`) is `PAYMENT_UNCONFIRMED` instead.
-- `MERCHANT_HEADER_LIMIT`: the merchant's proxy refused the 8 to 10 KiB payment header. Nothing settled, so paying again once the merchant accepts 16 KiB is safe.
+- `MERCHANT_HEADER_LIMIT`: the merchant's proxy refused the payment header (8 to 10 KiB, 22 KiB in Circle's USDC). Nothing settled, so paying again once the merchant accepts 16 KiB, or 32 KiB for USDC, is safe.
 - `CROSS_ORIGIN_REDIRECT`: the 402 came from another origin than the URL requested, after a redirect. Nothing was signed. An http to https redirect before the 402 changes the origin too, so it is refused: request the https URL directly.
 
 A 5xx to the paid request is re-sent with the same payment (`paidResends`, default 2) before `PAYMENT_UNCONFIRMED`. The client never signs a second payment for one request.

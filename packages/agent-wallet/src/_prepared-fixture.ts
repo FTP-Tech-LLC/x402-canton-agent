@@ -384,6 +384,16 @@ export function transferTail(t: {
   ];
 }
 
+/** The rest of a payment as the relay prepares it, due in two minutes. */
+export function paymentTail(): Parameters<typeof transferTail>[0] {
+  return {
+    requestedAt: new Date(Date.now() - 1000).toISOString(),
+    executeBefore: new Date(Date.now() + 120_000).toISOString(),
+    inputHoldingCids: ["00holding"],
+    meta: { values: {} },
+  };
+}
+
 /** Convenience: build an honest prepared tx from sender/receiver/amount only.
  *  Pass `tail` (the command's transfer) when the caller pins the fields after
  *  instrumentId, as transfer() does. */

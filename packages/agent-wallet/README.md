@@ -42,7 +42,7 @@ const res = await payFetch("https://api.example.com/resource");
 | `address` | Print the party id |
 | `balance` | Show every token the wallet holds |
 | `claim` | Accept incoming transfers |
-| `pay [--max <n>] [--pay-to <party>] [--asset <SYM>] <url>` | Fetch a URL and pay its 402 |
+| `pay [--max <n>] [--pay-to <payee>] [--asset <SYM>] [--method <m>] [--header "<name>: <value>"] [--data <body>] <url>` | Send a request and pay its 402, also one that takes only USDC on Base or Solana |
 | `withdraw --to <party> [--amount <n>] [--memo <text>]` | Send CC, or a token with `--admin <registrar> --id <SYM>`; `--memo` carries an exchange deposit tag |
 | `preapproval [--status]` | Merchant: let payments settle to this wallet |
 | `merge [--dry-run] [--yes]` | Fold many small holdings into a few |
@@ -57,7 +57,8 @@ const res = await payFetch("https://api.example.com/resource");
 ## Money safety
 
 - `--max` caps one payment in CC (in the token's unit with `--asset`), and `--pay-to` pins the payee. Both refuse before anything is signed. Without them `pay` pays what the 402 asks.
-- If a payment was signed and the request does not end in a 2xx, `pay` exits 2. The payment may have settled: do not pay again for that request, check `balance` first. Exit 1 means nothing was signed. The library throws `PAYMENT_UNCONFIRMED` when it cannot tell whether a signed payment settled.
+- If a payment was signed and the request does not end in a 2xx, `pay` exits 2. The payment may have settled: do not pay again for that request, check `balance` first. Exit 1 means nothing was paid. The library throws `PAYMENT_UNCONFIRMED` when it cannot tell whether a signed payment settled.
+- A seller that takes only USDC on Base or Solana is paid through FTP's service: the seller gets its USDC, and this wallet is charged the price plus 4% in CC, or plus 3% in USDCx, for up to $1 a payment. `--max` caps what leaves the wallet. If the seller does not take the USDC, what was paid becomes credit after the seller's time is up (about 20 minutes on Base, two on Solana), and later payments of this kind cost less. `CANTON_AGENT_CROSSCHAIN_URL=off` turns it off. In code it is off until `makePayingFetch` gets `crossChain: resolveCrossChain(process.env, "canton:mainnet")`.
 - If `withdraw`, `swap`, `merge` or `claim` times out, loses the connection or gets a 5xx, it may still have gone through. Check `balance` before you run it again.
 - `withdraw` without `--amount` sends the full balance.
 - A token such as USDCx is paid only with consent: list it in `CANTON_AGENT_PAYABLE_INSTRUMENTS` as `<admin>|<id>`.
