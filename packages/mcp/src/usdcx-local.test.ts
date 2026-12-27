@@ -136,11 +136,11 @@ describe("local server: get_balance states the USDCx budget", () => {
   it("under the CC limits, with the first line unchanged", async () => {
     const lines = await balanceLines({ allowDomains: ["api.example.com"], fundedCeiling: false, usdcxMaxPerTx: 1, usdcxDailyCap: 5 });
     expect(lines[0]).toMatch(/^100 CC \(1 amulet\) for agent::1220aaa/);
-    expect(lines).toContain("limits in USDCx: today 5 of 5 USDCx left, up to 1 USDCx per payment");
+    expect(lines).toContain("limits in USDCx and USDC, counted together: today 5 of 5 left, up to 1 per payment");
   });
 
   it("says USDCx payments are off when the owner set no USDCx caps", async () => {
     const lines = await balanceLines({ allowDomains: ["api.example.com"], fundedCeiling: false });
-    expect(lines).toContain("limits in USDCx: none set, so USDCx payments are off");
+    expect(lines).toContain("limits in USDCx and USDC: none set, so payments in them are off");
   });
 });

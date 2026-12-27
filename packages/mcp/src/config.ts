@@ -46,11 +46,11 @@ export interface SpendPolicy {
   payScope?: "any" | "catalog" | undefined;
   /** Where the owner changes `payScope`; named in the refusal. */
   payScopeUrl?: string | undefined;
-  /** USDCx per payment, in USDCx. `pay` with `asset: "USDCx"` runs only when
-   *  this AND `usdcxDailyCap` are set: unset is "no USDCx payments", never
-   *  "uncapped". The CC caps above never apply to USDCx. */
+  /** Per payment in USDCx or USDC. `pay` with `asset: "USDCx"` or `"USDC"` runs
+   *  only when this AND `usdcxDailyCap` are set: unset is "no such payments",
+   *  never "uncapped". The CC caps above never apply to them. */
   usdcxMaxPerTx?: number | undefined;
-  /** USDCx per UTC day, in USDCx, counted apart from the CC daily cap. */
+  /** USDCx and USDC together per UTC day, counted apart from the CC daily cap. */
   usdcxDailyCap?: number | undefined;
 }
 

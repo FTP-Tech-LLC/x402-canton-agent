@@ -666,12 +666,12 @@ describe("mergeHoldings — a busy relay is waited on, not a reason to stop", ()
     expect(res.updateIds).toEqual(["u2", "u3"]);
   });
 
-  it("a shed Scan read (503 scan_busy) is waited on too", async () => {
+  it.each(["scan_busy", "registry_busy"])("a held-back relay read (503 %s) is waited on too", async (error) => {
     const { relay } = whaleRelay();
     let n = 0;
     const fn = vi.fn(async (): Promise<string> => {
       n++;
-      if (n === 1) throw busy(503, { error: "scan_busy" }, 1);
+      if (n === 1) throw busy(503, { error }, 1);
       return `u${n}`;
     }) as unknown as typeof transfer;
     const waits: number[] = [];

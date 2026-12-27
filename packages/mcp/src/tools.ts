@@ -28,7 +28,7 @@ import {
   resolveTrustedDsoParty,
   SWAP_MAX_FEE_CC,
   CANTEX_CONNECT_PARTY,
-  KNOWN_INSTRUMENTS,
+  SWAP_TOKENS,
   isHoldingsExceedNodeLimitError,
   loadTcPool,
   tcOrders,
@@ -39,6 +39,11 @@ import {
   tcCancel,
   tcFills,
   formatTcFills,
+  describeCrossChainPayment,
+  isNothingPaid,
+  withJsonContentType,
+  type CrossChainPayment,
+  type CrossChainService,
   type TcContext,
   type AgentWallet,
   type BalanceResult,
@@ -59,11 +64,12 @@ import {
   type PolicyLedgerStore,
   type OperationRecord,
 } from "./policy.js";
-import { USDCX_INSTRUMENT_KEY, readUsdcxHolding } from "./usdcx.js";
+import { PAY_TOKENS, payTokenKey, readPayTokenHolding, type PayToken } from "./usdcx.js";
 import { capDecimal10, decimal10, trimDecimal } from "./amounts.js";
 import { holdingsLines, limitLines } from "./balance-lines.js";
 import type { CatalogCache, InstrumentSymbols } from "./catalog.js";
-import { formatCatalog } from "./catalog-format.js";
+import { NO_MATCH, formatCatalog } from "./catalog-format.js";
+import { formatBazaar, searchBazaar } from "./bazaar.js";
 import { GUIDE } from "./guide.js";
 import { formatHistory, HISTORY_MAX, type HistoryRow } from "./history.js";
 import { fetchPoolRows, formatPools, quoteSwap, timedQuoteDeps, venueReason, QUOTE_DEADLINE_MS } from "./swap-quote.js";
@@ -103,8 +109,11 @@ export interface PayingFetchOpts {
   onSigned?: (signed: { instrument: string; amount: string }) => void;
   /** Checks a URL a payment would go to (see the client's `checkPaymentUrl`). */
   checkPaymentUrl?: (url: string) => void | Promise<void>;
+  /** Pay APIs that take only USDC on Base or Solana (see the wallet's `crossChain`). */
+  crossChain?: CrossChainService;
+  onCrossChainPayment?: (payment: CrossChainPayment) => void;
   /** `0` means this call builds its payment once, with no retry of building it
-   *  (pay asks for it whenever max_cc is set, and for USDCx). A signed payment
+   *  (pay asks for it whenever max_cc is set, and for a token). A signed payment
    *  is never paid again on a 402 whatever this is.
    *  Absent, the server's own setting applies. */
   maxPaymentRetries?: number;
@@ -133,11 +142,16 @@ export interface WalletToolDeps {
    */
   serialize?: <T>(fn: () => Promise<T>) => Promise<T>;
   /**
-   * Offer `pay`'s `asset` parameter (pay in CC or USDCx) and the USDCx line in
+   * Offer `pay`'s `asset` parameter (pay in CC, USDCx or USDC) and the USDCx line in
    * get_balance. The local server always does; the hosted one only with
    * MCP_REMOTE_USDCX on, so with it off the tool schemas stay as they were.
    */
   usdcx?: boolean;
+  /**
+   * With it, `pay` also pays APIs that take only USDC on Base or Solana, and
+   * find_paid_apis searches for them. Absent: such a 402 is refused.
+   */
+  crossChain?: CrossChainService | undefined;
   /**
    * Register the Tradecraft queued-mode tools (tradecraft_queued_*). The local
    * server does; the hosted one does not, so its tool list stays as it was.
@@ -206,7 +220,7 @@ function toolError(where: string, err: unknown): ReturnType<typeof errText> {
   if (err instanceof PolicyError) return errText(`blocked by spend policy: ${err.message}`);
   const msg = err instanceof Error ? err.message : String(err);
   const cause =
-    err instanceof Error && err.cause instanceof Error && err.cause.message !== msg
+    err instanceof Error && err.cause instanceof Error && !msg.includes(err.cause.message)
       ? ` (${err.cause.message})`
       : "";
   return errText(`${where} failed: ${msg}${cause}`);
@@ -400,7 +414,8 @@ async function lighthouseVerify(
 
 /** Best-effort updateId from an x402 payment response header (PAYMENT-RESPONSE /
  *  X-PAYMENT-RESPONSE = base64 JSON carrying `transaction`). Balance remains the
- *  source of truth if this is absent. */
+ *  source of truth if this is absent. Only what looks like one: the merchant
+ *  writes it, and the agent reads it here and in the history. */
 function updateIdFromResponse(res: Response): string | undefined {
   const raw =
     res.headers.get("payment-response") ??
@@ -409,31 +424,14 @@ function updateIdFromResponse(res: Response): string | undefined {
   if (!raw) return undefined;
   try {
     const decoded = JSON.parse(Buffer.from(raw, "base64").toString("utf8")) as {
-      transaction?: string;
-      updateId?: string;
+      transaction?: unknown;
+      updateId?: unknown;
     };
-    return decoded.transaction ?? decoded.updateId;
+    const id = decoded.transaction ?? decoded.updateId;
+    return typeof id === "string" && /^1220[0-9a-f]{64}$/.test(id) ? id : undefined;
   } catch {
     return undefined;
   }
-}
-
-/** A JSON body goes out as JSON unless the agent set a content type: fetch
- *  labels a string body text/plain, and an API that reads JSON refuses that
- *  after the payment has settled. */
-export function withJsonContentType(
-  headers: Record<string, string> | undefined,
-  body: string | undefined
-): Record<string, string> | undefined {
-  if (body === undefined) return headers;
-  if (headers && Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) return headers;
-  try {
-    const v: unknown = JSON.parse(body);
-    if (typeof v !== "object" || v === null) return headers;
-  } catch {
-    return headers;
-  }
-  return { ...headers, "content-type": "application/json" };
 }
 
 export function buildFundingText(party: string, amount?: string): string {
@@ -471,6 +469,7 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
     history,
     feedback,
     claimSkip,
+    crossChain,
   } = deps;
   const serialize = deps.serialize ?? (<T,>(fn: () => Promise<T>): Promise<T> => fn());
   const recordOp = (op: OperationRecord): Promise<void> => recordOperation(ledger, op);
@@ -650,20 +649,27 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
   }
 
   if (newTools && catalog) {
+    // A wallet that pays only catalogue services has no use for others.
+    const searchesBazaar = crossChain !== undefined && !isCatalogOnly(policy);
     server.registerTool(
       "find_paid_apis",
       {
         title: "Find paid APIs",
         description:
-          "List the paid APIs in the facilitator's catalogue that `pay` can pay for: what each one does, its URL and method, and its price per call. Narrow it with `query` (words in the name, description or URL) or `type`. Read-only; creates no wallet and moves nothing.",
+          "List the paid APIs in the facilitator's catalogue that `pay` can pay for: what each one does, its URL and method, and its price per call. Narrow it with `query` (words in the name, description or URL) or `type`. " +
+          (searchesBazaar
+            ? "With `query` it also searches Coinbase's public x402 Bazaar for APIs that take USDC on Base or Solana; `pay` pays those too. "
+            : "") +
+          "Read-only; creates no wallet and moves nothing.",
         inputSchema: {
           query: z.string().max(200).optional().describe('Words to look for, e.g. "indexer" or "completions"'),
           type: z.string().max(40).optional().describe('Resource type, e.g. "http"'),
         },
-        annotations: { title: "Find paid APIs", readOnlyHint: true, openWorldHint: false },
+        annotations: { title: "Find paid APIs", readOnlyHint: true, openWorldHint: searchesBazaar },
       },
-      async ({ query, type }) => {
+      async ({ query, type }, extra) => {
         try {
+          const bazaar = searchesBazaar && query?.trim() ? searchBazaar(query, crossChain.url, extra.signal) : undefined;
           const entries = await catalog.get();
           if (entries === undefined) {
             return errText(
@@ -671,7 +677,16 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
             );
           }
           const symbols = await instrumentSymbols?.get();
-          return text(formatCatalog(entries, { query, type, symbols }));
+          const found = formatCatalog(entries, { query, type, symbols });
+          if (bazaar === undefined) return text(found);
+          const only = Array.isArray(policy.allowDomains)
+            ? `\n\n\`pay\` pays only the domains the owner allowed: ${policy.allowDomains.join(", ") || "none"}.`
+            : "";
+          const elsewhere = await bazaar;
+          const parts = [found, formatBazaar(elsewhere, deps.usdcx === true) + only];
+          // What was found comes first.
+          if (found.startsWith(NO_MATCH) && elsewhere?.found.length) parts.reverse();
+          return text(parts.join("\n\n"));
         } catch (err) {
           return toolError("find_paid_apis", err);
         }
@@ -927,19 +942,27 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
   // from newTools: with it off, the schema is what newTools alone gives.
   const payAssetShape = {
     asset: z
-      .enum(["CC", "USDCx"])
+      .enum(["CC", ...PAY_TOKENS])
       .optional()
       .describe(
         (newTools
           ? "Pay in this asset when the 402 offers several. Omit to pay in CC when the API offers it. "
           : "Pay in this asset when the 402 offers several. Omit to pay the first entry the API lists. ") +
-          "USDCx has its own per-payment and daily caps, set by the owner."
+          "USDCx and USDC (the one Circle issues on Canton) are two different tokens; both count against the owner's " +
+          "per-payment and daily USDCx caps."
       ),
+    max_usdcx: z
+      .number()
+      .positive()
+      .optional()
+      .describe("With asset USDCx or USDC: the most this pay call may spend, in that token. It can only lower the owner's limits."),
   };
   /** What the queued part of pay hands back: the answer, when the call ends
    *  there (refused, cancelled, failed), or a settled payment whose response
    *  is still to be read. */
-  type PayStep = ToolResult | { paid: { res: Response; head: string; updateId: string | undefined; moved: boolean } };
+  type PayStep =
+    | ToolResult
+    | { paid: { res: Response; head: string; updateId: string | undefined; moved: boolean; elsewhere: CrossChainPayment | undefined } };
 
   /** The rest of a pay call, after the queue is released: the Lighthouse check
    *  and the merchant's body. The payment has settled by the time the headers
@@ -947,7 +970,7 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
    *  every other pay, withdraw, swap and claim on the wallet. */
   const afterPay = async (step: PayStep, maxResponseChars: number | undefined): Promise<ToolResult> => {
     if (!("paid" in step)) return step;
-    const { res, head, updateId, moved } = step.paid;
+    const { res, head, updateId, moved, elsewhere } = step.paid;
     const verify = updateId ? await lighthouseVerify(updateId) : null;
     const verifyLine = verify
       ? verify.ok
@@ -973,18 +996,21 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
             ? `\n[truncated: ${shown.length} of ${body.text.length}]`
             : "";
     // An error the API answered after taking the payment: say what that means
-    // for the next call, which is where an agent pays twice.
+    // for the next call, which is where an agent pays twice. Whether an API on
+    // another network took its payment is not known yet.
+    const kept = elsewhere ? "" : "kept the payment and ";
     const next =
       !newTools || !moved || res.status < 400 || res.status === 402
         ? ""
         : res.status < 500
-          ? `\nThe API kept the payment and refused the request as sent (HTTP ${res.status}). ` +
+          ? `\nThe API ${kept}refused the request as sent (HTTP ${res.status}). ` +
             "Fix the request (the body above says what is wrong) before paying again: the same request pays again for the same answer."
-          : `\nThe API kept the payment and failed (HTTP ${res.status}). Paying again pays again; tell the user before retrying.`;
+          : `\nThe API ${kept}failed (HTTP ${res.status}). Paying again pays again; tell the user before retrying.`;
     return text(
       `HTTP ${res.status}; ${head}` +
         (updateId ? `; updateId ${updateId}` : "") +
         verifyLine +
+        (elsewhere ? `\n${describeCrossChainPayment(elsewhere, res.ok)}` : "") +
         `\n--- response body ---\n${shown}${cut}${next}`
     );
   };
@@ -994,14 +1020,18 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
     {
       title: "Pay an x402-gated URL",
       description:
-        "MOVES FUNDS OUT. Pay for an HTTP 402 / x402-gated resource and return its response. Supports GET and POST (pass method/headers/body to pay a POST API such as an LLM completions endpoint). Bounded by the spend policy (allowed domains, per-tx cap, daily cap, funded ceiling) set by the owner at startup. Calls the URL exactly once — do NOT wrap in a retry loop (the first payment can take ~60-90s; that is normal, not a failure).",
+        "MOVES FUNDS OUT. Pay for an HTTP 402 / x402-gated resource and return its response. Supports GET and POST (pass method/headers/body to pay a POST API such as an LLM completions endpoint). " +
+        (crossChain
+          ? `Also pays APIs that take only USDC on Base or Solana, up to $1 a call: this wallet is charged in ${deps.usdcx ? "CC or USDCx" : "CC"}, and the API gets its USDC. `
+          : "") +
+        "Bounded by the spend policy (allowed domains, per-tx cap, daily cap, funded ceiling) set by the owner at startup. Calls the URL exactly once — do NOT wrap in a retry loop (the first payment can take ~60-90s; that is normal, not a failure).",
       inputSchema: {
         ...(newTools ? payNewShape : payShape),
         ...(deps.usdcx ? payAssetShape : {}),
       } as typeof payNewShape & typeof payAssetShape,
       annotations: { title: "Pay (moves funds OUT)", readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     },
-    async ({ url, method, headers, body: reqBody, max_cc, max_response_chars, asset }, extra) => afterPay(await serialize(async (): Promise<PayStep> => {
+    async ({ url, method, headers, body: reqBody, max_cc, max_response_chars, asset, max_usdcx }, extra) => afterPay(await serialize(async (): Promise<PayStep> => {
       // A queued call runs only when the money moves before it are done, which
       // can take minutes. If the client stopped waiting meanwhile (an MCP client
       // gives up after about 60 s), the agent may already be retrying: paying
@@ -1018,12 +1048,13 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
       // answering 402 after settling drains the wallet while the breaker reads
       // zero. Whatever happens, if the balance went down we owe the ledger an
       // entry.
+      const token: PayToken | undefined = asset === "CC" ? undefined : asset;
       let w: Awaited<ReturnType<typeof getWallet>> | undefined;
       let before: number | undefined;
       let spent = 0;
       // Which of the owner's limits set the signer's ceiling, if one did.
       let capLimit: { which: string; field: "maxPerTx" | "dailyCap"; spentToday: number } | undefined;
-      // Canton Coin is counted the same way as USDCx below: the larger of
+      // Canton Coin is counted the same way as a token below: the larger of
       // what the balance shows gone and what the signer signed. A signed
       // transfer can be settled by anyone until its executeBefore, so a
       // merchant that answers first and settles a few seconds later is not in
@@ -1034,9 +1065,11 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
       let signedCC = 0;
       /** Signed CC the balance does not show (yet, or it could not be read). */
       const unseenCC = (): number => (signedCC - movedCC > 1e-10 ? signedCC - movedCC : 0);
-      // Set only for asset "USDCx": the most the signer may sign in USDCx.
+      // Set only for a payment in a token: the most the signer may sign in it.
       let usdcxCeiling: number | undefined;
-      // A USDCx payment is counted as the larger of what the balance shows
+      // Set once this wallet paid for USDC on another network.
+      let elsewhere: CrossChainPayment | undefined;
+      // A token payment is counted as the larger of what the balance shows
       // gone and what the signer signed in this call: a payment the
       // facilitator has not settled yet is not in the balance, and it is still
       // money the merchant can collect. When either balance read fails or is
@@ -1047,6 +1080,7 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
       let beforeU: number | undefined;
       let afterU: number | undefined;
       let signedU = 0;
+      let signedToken: PayToken | undefined;
       let spentU = 0;
       const recordWhatLeft = async (responded: boolean): Promise<void> => {
         if (!w || before === undefined) return;
@@ -1062,8 +1096,8 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
         } catch {
           // Throwing here would replace the caller's real error with ours.
         }
-        if (usdcxCeiling === undefined) return;
-        afterU = await readUsdcxHolding(relayFor(w), w.party);
+        if (token === undefined || usdcxCeiling === undefined) return;
+        afterU = await readPayTokenHolding(relayFor(w), w.party, token);
         spentU =
           beforeU !== undefined && afterU !== undefined
             ? Math.max(0, beforeU - afterU, signedU)
@@ -1076,9 +1110,11 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
           // As above: the caller's own error matters more than ours.
         }
       };
-      /** The USDCx the balance shows gone, when both reads worked. */
-      const usdcxMoved = (): number =>
+      /** What of the token the balance shows gone, when both reads worked. */
+      const tokenMoved = (): number =>
         beforeU !== undefined && afterU !== undefined ? Math.max(0, beforeU - afterU) : 0;
+      /** Whether more of the token was signed than the balance shows gone. */
+      const tokenUnseen = (): boolean => signedU - tokenMoved() > 1e-10;
       try {
         w = await getWallet();
         const led = await ledger.read(Date.now());
@@ -1087,39 +1123,43 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
         // first entry as such refused every API that lists a token before CC.
         // Without newTools, 2.3.0's path exactly: the first entry.
         let assetOpts: PayingFetchOpts = newTools ? { defaultAsset: "CC" } : {};
-        if (asset === "USDCx" && max_cc !== undefined) {
-          throw new PolicyError('max_cc caps Canton Coin; it cannot be combined with asset "USDCx", which has its own caps.');
+        if (token && max_cc !== undefined) {
+          throw new PolicyError(`max_cc caps Canton Coin; it cannot be combined with asset "${token}". Use max_usdcx.`);
         }
-        if (asset === "USDCx" && !ledger.recordOutboundUSDCx) {
-          throw new PolicyError("pay in USDCx is not available here: this server cannot count USDCx spending.");
+        if (!token && max_usdcx !== undefined) {
+          throw new PolicyError('max_usdcx caps a payment in USDCx or USDC: it needs asset "USDCx" or "USDC". For Canton Coin use max_cc.');
         }
-        // A USDCx payment spends no CC, so the CC budget's "already used up"
+        if (token && !ledger.recordOutboundUSDCx) {
+          throw new PolicyError(`pay in ${token} is not available here: this server cannot count ${token} spending.`);
+        }
+        // A token payment spends no CC, so the CC budget's "already used up"
         // checks (daily cap, funded ceiling) do not apply to it; the payee
         // checks do. Its own budget is checked right after.
         const gatePolicy: SpendPolicy =
-          asset === "USDCx" ? { ...policy, dailyCap: undefined, fundedCeiling: false } : policy;
+          token ? { ...policy, dailyCap: undefined, fundedCeiling: false } : policy;
         // Catalogue-only (the owner's choice, or --allow-domains catalog): the
-        // URL must be a catalogue service, for CC and USDCx alike. The catalogue
+        // URL must be a catalogue service, for CC and tokens alike. The catalogue
         // is read only here, so every other wallet is untouched when it is down.
         // The request may not be redirected, so the URL that gets paid is the
         // URL that was checked; the init reaches the probe and the paid request
         // alike. Any other wallet pays only within the origin of `url` (the
         // client's rule), at URLs that pass these same checks. D's gatePolicy
-        // keeps allowDomains and payScope; for USDCx it only drops the CC day and
+        // keeps allowDomains and payScope; for a token it only drops the CC day and
         // the funded ceiling.
         const catalogOnly = isCatalogOnly(gatePolicy);
         const catalog = catalogOnly ? await readCatalog() : undefined;
         assertPayAllowed(gatePolicy, led, url, catalog);
         assertNotRelay(url, w.relayUrl);
         const relayUrl = w.relayUrl;
-        if (asset === "USDCx") {
-          usdcxCeiling = assertUsdcxPayAllowed(policy, led);
+        if (token) {
+          usdcxCeiling = Math.min(assertUsdcxPayAllowed(policy, led, token), max_usdcx ?? Infinity);
+          const key = payTokenKey(token);
           assetOpts = {
-            preferAsset: "USDCx",
-            payableInstruments: [USDCX_INSTRUMENT_KEY],
+            preferAsset: token,
+            payableInstruments: [key],
             // Never passed for CC: a non-empty instrument map makes the signer
             // refuse Canton Coin when no CC ceiling is set.
-            maxPaymentValueByInstrument: { [USDCX_INSTRUMENT_KEY]: capDecimal10(usdcxCeiling, policy.usdcxDailyCap) },
+            maxPaymentValueByInstrument: { [key]: capDecimal10(usdcxCeiling, policy.usdcxDailyCap) },
             // One signature per call, so the daily USDCx cap is checked against
             // exactly one payment.
             maxPaymentRetries: 0,
@@ -1128,7 +1168,7 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
           assetOpts = { preferAsset: "CC" };
         }
         before = toNum((await relayFor(w).balance(w.party)).cc);
-        if (usdcxCeiling !== undefined) beforeU = await readUsdcxHolding(relayFor(w), w.party);
+        if (token) beforeU = await readPayTokenHolding(relayFor(w), w.party, token);
         // THE PER-TX CAP HAS TO REACH THE ONE PLACE THAT KNOWS THE AMOUNT.
         //
         // `pay` cannot pre-check the charge the way `withdraw` does — the
@@ -1156,7 +1196,7 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
         // A refusal at this ceiling comes from the signer, not the policy, so
         // say here which of the owner's limits set it and where they raise it.
         // Not for max_cc (the agent's own cap), the funded ceiling (it rises by
-        // claiming funds) or a USDCx payment (its caps are its own).
+        // claiming funds) or a token payment (its caps are its own).
         if (ceiling !== undefined && ceiling === policyCeiling && usdcxCeiling === undefined && policy.limitsUrl) {
           const leftToday =
             policy.dailyCap === undefined ? undefined : Math.max(0, policy.dailyCap - led.spentTodayCC);
@@ -1177,15 +1217,24 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
             ? {}
             : { maxPaymentValue: ceiling === policy.maxPerTx ? String(policy.maxPerTx) : decimal10(ceiling) }),
           ...(max_cc !== undefined ? { maxPaymentRetries: 0 } : {}),
-          // Every pay counts what was signed, CC and USDCx alike.
+          // Every pay counts what was signed, CC and tokens alike.
           onSigned: (signed) => {
-            if (signed.instrument === USDCX_INSTRUMENT_KEY) signedU += toNum(signed.amount);
-            else if (signed.instrument.endsWith("|Amulet")) signedCC += toNum(signed.amount);
+            const paidIn = PAY_TOKENS.find((t) => payTokenKey(t) === signed.instrument);
+            if (paidIn) {
+              signedU += toNum(signed.amount);
+              signedToken = paidIn;
+            } else if (signed.instrument.endsWith("|Amulet")) {
+              signedCC += toNum(signed.amount);
+            }
           },
           checkPaymentUrl: (u) => {
             assertPayAllowed(gatePolicy, led, u, catalog);
             assertNotRelay(u, relayUrl);
           },
+          // One call signs one payment: a refused one is the agent's to make again.
+          ...(crossChain
+            ? { crossChain: { ...crossChain, rebuys: 0 }, onCrossChainPayment: (p: CrossChainPayment) => (elsewhere = p) }
+            : {}),
           ...assetOpts,
         });
         let res;
@@ -1204,38 +1253,46 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
         }
         await recordWhatLeft(true);
         const after = afterCC ?? before;
-        const updateId = updateIdFromResponse(res);
+        // The receipt of an API on another network names a transaction there, not ours.
+        const updateId = elsewhere ? elsewhere.updateId : updateIdFromResponse(res);
         await recordOp({
           kind: "pay",
-          ...(usdcxCeiling === undefined
+          ...(token === undefined
             ? { amountCC: spent }
-            : { asset: "USDCx", amount: spentU, ...(spent > 0 ? { amountCC: spent } : {}) }),
+            : { asset: token, amount: spentU, ...(spent > 0 ? { amountCC: spent } : {}) }),
           detail: `${new URL(res.url || url).host} (HTTP ${res.status})`,
           updateId,
           ok: res.ok,
         });
-        // CC that fell during a USDCx call (dust, a fee) counts against the CC
+        // CC that fell during a token call (dust, a fee) counts against the CC
         // day, so the agent is told about it too.
         const alsoCC = spent > 0 ? `; also ${spent.toFixed(10)} CC` : "";
+        // Without `asset`, a token is paid only by the consent in
+        // CANTON_AGENT_PAYABLE_INSTRUMENTS, and no cap counts it.
+        const uncapped =
+          token === undefined && signedU > 0 ? `; also signed ${signedU.toFixed(10)} ${signedToken}, which no cap counts` : "";
+        const collectable =
+          "the merchant can still collect it, so funds may still move. Do NOT call pay again for this request";
         const head =
-          usdcxCeiling === undefined
+          token === undefined
             ? unseenCC() > 0
               ? `counted ${spent.toFixed(10)} CC; signed ${signedCC.toFixed(10)} CC that ` +
                 `${afterCC === undefined ? "the balance could not be read to confirm" : "the balance does not show yet"}: ` +
-                `the merchant can still collect it, so funds may still move. Do NOT call pay again for this request; ` +
-                `balance ${afterCC === undefined ? "unknown" : `${afterCC.toFixed(10)} CC`}`
-              : `spent ${spent.toFixed(10)} CC; balance ${after.toFixed(10)} CC`
+                `${collectable}; balance ${afterCC === undefined ? "unknown" : `${afterCC.toFixed(10)} CC`}${uncapped}`
+              : `spent ${spent.toFixed(10)} CC; balance ${after.toFixed(10)} CC${uncapped}`
             : beforeU !== undefined && afterU !== undefined
-              ? `spent ${spentU.toFixed(10)} USDCx; balance ${afterU.toFixed(10)} USDCx${alsoCC}`
-              : `counted ${spentU.toFixed(10)} USDCx, not necessarily spent (the USDCx balance could not be read, ` +
-                `so the full ceiling was counted against today's USDCx cap); signed ${signedU.toFixed(10)} USDCx; ` +
-                `balance ${afterU === undefined ? "unknown" : `${afterU.toFixed(10)} USDCx`}${alsoCC}`;
+              ? (tokenUnseen()
+                  ? `counted ${spentU.toFixed(10)} ${token}; signed ${signedU.toFixed(10)} ${token} that the balance does not show yet: ${collectable}`
+                  : `spent ${spentU.toFixed(10)} ${token}`) + `; balance ${afterU.toFixed(10)} ${token}${alsoCC}`
+              : `counted ${spentU.toFixed(10)} ${token}, not necessarily spent (the ${token} balance could not be read, ` +
+                `so the full ceiling was counted against today's USDCx cap); signed ${signedU.toFixed(10)} ${token}` +
+                `${signedU > 0 ? `: ${collectable}` : ""}; balance ${afterU === undefined ? "unknown" : `${afterU.toFixed(10)} ${token}`}${alsoCC}`;
         // The Lighthouse check and the body: afterPay, once the queue is free.
         // "The API kept the payment" needs evidence it settled: the balance
         // fell, or the API sent a settlement (PAYMENT-RESPONSE). A transfer
         // signed but not seen is in `head` already ("may still be collected").
-        const moved = movedCC > 0 || usdcxMoved() > 0 || (updateId !== undefined && updateId !== "");
-        return { paid: { res, head, updateId, moved } };
+        const moved = elsewhere !== undefined || movedCC > 0 || tokenMoved() > 0 || updateId !== undefined;
+        return { paid: { res, head, updateId, moved, elsewhere } };
       } catch (err) {
         // FUNDS MAY ALREADY HAVE MOVED, AND THE AGENT IS THE ONE WHO DECIDES
         // WHETHER TO RETRY.
@@ -1248,96 +1305,121 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
         //
         // Still `isError`: the call DID fail. Dressing it as success would be a
         // worse lie than the one this fixes.
+
+        // Two refusals of the signer are said in the agent's terms. After a
+        // signature the text can hold the merchant's words, and they decide nothing.
+        const unsigned = signedCC + signedU === 0;
         // The signer names the amount it refused; the link fills in the limit
         // that would have let it through.
         const refusal =
-          capLimit && policy.limitsUrl && err instanceof Error
+          unsigned && capLimit && policy.limitsUrl && err instanceof Error
             ? /payment amount (\S+) exceeds the max payment value/.exec(err.message)
             : null;
-        let base = toolError("pay", err);
+        let answer = toolError("pay", err);
         // Nothing was signed: the API asks for a token this wallet may not
         // spend. Say that in the agent's terms, not the signer's env var. Only
         // with newTools: there the default entry is CC whenever the 402 offers
         // it, so reaching this refusal means it does not; without it the first
         // entry was taken and CC may well have been offered.
-        const token =
-          newTools && err instanceof Error ? /not configured to spend \S+\|([A-Za-z0-9._-]+)\./.exec(err.message) : null;
-        if (token) {
-          base = errText(
-            `pay: this API does not take CC; it asks for ${token[1]}.` +
-              (deps.usdcx && token[1] === "USDCx" && asset !== "USDCx" ? ' Pass asset "USDCx" to pay in USDCx.' : " This wallet cannot pay it.") +
+        const asked =
+          unsigned && newTools && err instanceof Error ? /not configured to spend (\S+\|([A-Za-z0-9._-]+))\./.exec(err.message) : null;
+        if (asked) {
+          const payable = deps.usdcx ? PAY_TOKENS.find((t) => payTokenKey(t) === asked[1]) : undefined;
+          answer = errText(
+            `pay: this API does not take CC; it asks for ${asked[2]}.` +
+              (payable && asset !== payable ? ` Pass asset "${payable}" to pay in ${payable}.` : " This wallet cannot pay it.") +
               " Nothing was paid."
+          );
+        }
+        // The service that pays on other networks refused a payment signed for it
+        // and says that it took nothing.
+        const refusedUnpaid = isNothingPaid(err) && !unsigned;
+        const outcome = refusedUnpaid ? "refused, nothing charged" : "failed after paying";
+        const counted = spentU > 0 ? `${spentU.toFixed(10)} ${token}` : spent > 0 ? `${spent.toFixed(10)} CC` : undefined;
+        if (refusedUnpaid && counted) {
+          answer = errText(
+            `${answer.content[0]!.text} The payment had been signed, so this call counts ${counted} toward this wallet's limits: ` +
+              "the larger of what was signed and what left the wallet."
           );
         }
         if (refusal && capLimit && policy.limitsUrl) {
           const amount = Number(refusal[1]);
           const need = capLimit.field === "maxPerTx" ? amount : capLimit.spentToday + amount;
-          base = errText(
-            `${base.content[0]!.text} The payment is capped at ${capLimit.which}; the owner can raise it on ` +
+          answer = errText(
+            `${answer.content[0]!.text} The payment is capped at ${capLimit.which}; the owner can raise it on ` +
               `${limitsLink(policy.limitsUrl, capLimit.field, need)}.`
           );
         }
-        if (usdcxCeiling === undefined) {
+        if (token === undefined) {
           if (spent > 0) {
             // The host only, like a successful payment: the query can carry keys.
-            await recordOp({ kind: "pay", amountCC: spent, detail: `${new URL(url).host} (failed after paying)`, ok: false });
+            await recordOp({
+              kind: "pay",
+              amountCC: spent,
+              detail: `${new URL(url).host} (${outcome})`,
+              ...(elsewhere ? { updateId: elsewhere.updateId } : {}),
+              ok: false,
+            });
           }
         } else if (spentU > 0 || spent > 0) {
           await recordOp({
             kind: "pay",
-            asset: "USDCx",
+            asset: token,
             amount: spentU,
             ...(spent > 0 ? { amountCC: spent } : {}),
-            detail: `${new URL(url).host} (failed after paying)`,
+            detail: `${new URL(url).host} (${outcome})`,
+            ...(elsewhere ? { updateId: elsewhere.updateId } : {}),
             ok: false,
           });
         }
         const warns: string[] = [];
-        if (movedCC > 0) {
-          warns.push(
-            `WARNING: the wallet balance fell by ${movedCC.toFixed(10)} CC during ` +
-              `this call — funds MOVED. Do NOT call pay again for this request; ` +
-              `confirm with get_balance and check whether the merchant delivered.`
-          );
-        }
-        if (unseenCC() > 0) {
+        const check = elsewhere
+          ? "the order named below says what became of the payment."
+          : "confirm with get_balance and check whether the merchant delivered.";
+        const fell = (balance: string, by: string): string =>
+          refusedUnpaid
+            ? `NOTE: ${balance} fell by ${by} during this call. This payment was refused and not charged, so another ` +
+              "payment of this wallet may have moved it. Check get_balance before you call pay again."
+            : `WARNING: ${balance} fell by ${by} during this call — funds MOVED. ` +
+              `Do NOT call pay again for this request; ${check}`;
+        if (movedCC > 0) warns.push(fell("the wallet balance", `${movedCC.toFixed(10)} CC`));
+        if (unseenCC() > 0 && !refusedUnpaid) {
           // Whatever the error says (a 402 "rejected" included), a signed
           // transfer stays collectable until it expires.
           const unseen = afterCC === undefined ? "the balance could not be read" : "the balance does not show it yet";
           warns.push(
             `WARNING: a payment of ${signedCC.toFixed(10)} CC was signed during this call and ${unseen}; ` +
               `whatever the error below says, the merchant can still collect it, so funds may still move. ` +
-              `Do NOT call pay again for this request; confirm with get_balance and check whether the merchant delivered.`
+              `Do NOT call pay again for this request; ${check}`
           );
         }
-        const movedU = usdcxMoved();
+        const movedU = tokenMoved();
         if (movedU > 0) {
-          warns.push(
-            `WARNING: the wallet's USDCx balance fell by ${movedU.toFixed(10)} USDCx during ` +
-              `this call — funds MOVED. Do NOT call pay again for this request; ` +
-              `confirm with get_balance and check whether the merchant delivered.`
-          );
-        } else if (signedU > 0) {
+          warns.push(fell(`the wallet's ${token} balance`, `${movedU.toFixed(10)} ${token}`));
+        } else if (signedU > 0 && !refusedUnpaid) {
           // A signed transfer the balance does not show (yet, or because it
           // could not be read) is still money the merchant can collect.
           const usable = beforeU !== undefined && afterU !== undefined;
-          const unseen = usable ? "the balance does not show it yet" : "the USDCx balance could not be read";
+          const unseen = usable
+            ? " and the balance does not show it yet"
+            : token
+              ? ` and the ${token} balance could not be read`
+              : "";
           warns.push(
-            `WARNING: a payment of ${signedU.toFixed(10)} USDCx was signed during this call and ${unseen}; ` +
-              `the merchant can still collect it, so funds MOVED. Do NOT call pay again for this request; ` +
-              `confirm with get_balance and check whether the merchant delivered.` +
-              (usable
+            `WARNING: a payment of ${signedU.toFixed(10)} ${signedToken} was signed during this call${unseen}; ` +
+              `the merchant can still collect it, so funds MOVED. Do NOT call pay again for this request; ${check}` +
+              (usable || token === undefined
                 ? ""
-                : ` ${spentU.toFixed(10)} USDCx (the full ceiling) was counted against today's USDCx cap, not necessarily spent.`)
+                : ` ${spentU.toFixed(10)} ${token} (the full ceiling) was counted against today's USDCx cap, not necessarily spent.`)
           );
         }
         if (warns.length > 0) {
           return {
-            ...base,
-            content: [...warns.map((t) => ({ type: "text" as const, text: t })), ...base.content],
+            ...answer,
+            content: [...warns.map((t) => ({ type: "text" as const, text: t })), ...answer.content],
           };
         }
-        return base;
+        return answer;
       }
     }), max_response_chars)
   );
@@ -1391,7 +1473,7 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
       title: "Swap CC and tokens on a venue",
       description:
         "MOVES FUNDS OUT to a swap venue and brings the counter-asset back. Swaps `amount` of `in` for `out` — Canton Coin (CC) or a known token (" +
-        Object.keys(KNOWN_INSTRUMENTS).join(", ") +
+        SWAP_TOKENS.join(", ") +
         ") — on Cantex Connect (the default for a CC input; 50 CC minimum; fills at ITS rate when it executes, there is no on-ledger floor) or the Tradecraft AMM (venue `tradecraft`, the default for a token input; enforces the slippage floor when a memo key is configured), or `auto` (compares free quotes, takes the better output). " +
         "The input only ever goes to the pinned venue parties, never to an address from a quote. Bounded by the spend policy: a CC input is checked against the per-tx cap, daily cap and funded ceiling BEFORE anything moves; a token input against the per-tx cap, on the venue's quoted CC value, before any ticket fee. " +
         "The ticket normally comes from the x402 swap endpoint for a small CC fee (0.01 CC live, capped at " +
@@ -1399,7 +1481,7 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
         "); `direct: true` quotes the venue itself for free. " +
         "Waits until the output lands (up to ~2 minutes; that is normal). Call it ONCE per swap — never retry on a timeout or error without checking get_balance first: the input may already have been sent.",
       inputSchema: {
-        in: z.string().describe("Symbol to sell: CC or a known token (" + Object.keys(KNOWN_INSTRUMENTS).join(", ") + ")"),
+        in: z.string().describe("Symbol to sell: CC or a known token (" + SWAP_TOKENS.join(", ") + ")"),
         out: z.string().describe("Symbol to buy (same set)"),
         amount: z.string().describe('Amount of `in` to swap, as a decimal string, e.g. "60"'),
         venue: z
@@ -1773,7 +1855,7 @@ export function registerWalletTools(server: McpServer, deps: WalletToolDeps): vo
   const tcCtx = (w: AgentWallet): TcContext => ({ relay: relayFor(w), wallet: w });
   const pairSchema = z
     .string()
-    .describe('The pool as two symbols, e.g. "CC/CBTC" (CC or a known token: ' + Object.keys(KNOWN_INSTRUMENTS).join(", ") + ")");
+    .describe('The pool as two symbols, e.g. "CC/CBTC" (CC or a known token: ' + SWAP_TOKENS.join(", ") + ")");
   const splitPair = (pair: string): [string, string] => {
     const p = pair.split("/").map((x) => x.trim());
     if (p.length !== 2 || !p[0] || !p[1]) throw new Error(`pair must look like "CC/CBTC" (got ${JSON.stringify(pair)})`);

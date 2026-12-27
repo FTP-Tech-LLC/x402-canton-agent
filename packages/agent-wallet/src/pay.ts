@@ -19,6 +19,7 @@ import {
   resolveSwapSymbol,
   resolveTrustedRegistryParties,
 } from "./registry-parties.js";
+import { makeCrossChainPayer, takesUsdcElsewhere, type CrossChainPayment, type CrossChainService } from "./cross-chain.js";
 import { withPayLock } from "./pay-lock.js";
 import { walletDir, type AgentWallet } from "./store.js";
 import type { HashBindingOptions } from "./verify-prepared.js";
@@ -29,7 +30,7 @@ export interface PayOpts extends EnsureWalletOpts {
   /**
    * How to bind the relay-returned hash to the validated bytes before signing
    * each autopay transfer. Omitted → the env-resolved default, which is the REAL
-   * conformant V2 hash recompute (canton-hash.ts) unless CANTON_AGENT_TRUST_
+   * conformant hash recompute (canton-hash.ts) unless CANTON_AGENT_TRUST_
    * RELAY_HASH opts into the escape hatch. Supply a `recomputeHash` to override.
    * See HashBindingOptions / verify-prepared.ts.
    */
@@ -89,6 +90,12 @@ export interface PayOpts extends EnsureWalletOpts {
    *  is signed, and each URL of the same origin the paid request is redirected
    *  to. Throw to refuse. */
   checkPaymentUrl?: (url: string) => void | Promise<void>;
+  /** Pay sellers that take only USDC on Base or Solana through this service
+   *  (cross-chain.ts). `expectedPayTo` is then the seller's address there.
+   *  Omitted: such a 402 is refused. */
+  crossChain?: CrossChainService;
+  /** Called for every payment on another network that this wallet paid the service for. */
+  onCrossChainPayment?: (payment: CrossChainPayment) => void;
 }
 
 /**
@@ -151,7 +158,14 @@ export function buildPreferAssetSelector(
     // A default, not a choice: without it, the first entry as before.
     if (opts.fallBackToFirst && cands[0]) return cands[0];
     const offered = [
-      ...new Set(cands.map((a) => a.extra?.instrumentId?.id ?? a.asset)),
+      ...new Set(
+        cands.map((a) => {
+          const inst = a.extra?.instrumentId;
+          const name = inst?.id ?? a.asset;
+          // The name asked for, under another issuer, is another token.
+          return inst && name.toLowerCase() === want ? `${name} of ${inst.admin}` : name;
+        })
+      ),
     ].join(", ");
     throw new Error(
       `--asset ${preferAsset}: the 402 does not offer that instrument (offered: ${offered}). ` +
@@ -277,10 +291,12 @@ export async function makePayingFetchForWallet(
     | "payableInstruments"
     | "onSigned"
     | "checkPaymentUrl"
+    | "crossChain"
+    | "onCrossChainPayment"
   >,
   lockHome?: string
 ): Promise<typeof globalThis.fetch> {
-  const signer = makeRelaySigner(wallet, {
+  const signerOpts = {
     apiKey: opts.apiKey,
     ...(opts.hashBinding ? { hashBinding: opts.hashBinding } : {}),
     ...(opts.maxPaymentValue !== undefined
@@ -289,26 +305,54 @@ export async function makePayingFetchForWallet(
     ...(opts.maxPaymentValueByInstrument !== undefined
       ? { maxPaymentValueByInstrument: opts.maxPaymentValueByInstrument }
       : {}),
-    ...(opts.expectedPayTo !== undefined
-      ? { expectedPayTo: opts.expectedPayTo }
-      : {}),
     ...(opts.payableInstruments !== undefined
       ? { payableInstruments: opts.payableInstruments }
       : {}),
     ...(opts.onSigned !== undefined ? { onSigned: opts.onSigned } : {}),
+  };
+  const signer = makeRelaySigner(wallet, {
+    ...signerOpts,
+    ...(opts.expectedPayTo !== undefined ? { expectedPayTo: opts.expectedPayTo } : {}),
   });
   const selectRequirements = assetSelector(opts);
   // Both the probe and the paid retry go out with a User-Agent (the retry
   // keeps the caller's headers and goes through this same fetch).
   const fetchUa: typeof globalThis.fetch = (input, init) => withDefaultUserAgent(globalThis.fetch)(input, init);
-  const paying = wrapFetchWithCantonPayment(fetchUa, signer, {
+  const clientOpts = {
     ...(opts.maxPaymentRetries !== undefined
       ? { maxPaymentRetries: opts.maxPaymentRetries }
       : {}),
     ...(opts.paidResends !== undefined ? { paidResends: opts.paidResends } : {}),
     ...(selectRequirements ? { selectRequirements } : {}),
+  };
+  const payingOpts = {
+    ...clientOpts,
     ...(opts.checkPaymentUrl !== undefined ? { checkPaymentUrl: opts.checkPaymentUrl } : {}),
-  });
+  };
+  const { crossChain } = opts;
+  let paying = wrapFetchWithCantonPayment(fetchUa, signer, payingOpts);
+  if (crossChain !== undefined) {
+    const serviceSigner = makeRelaySigner(wallet, {
+      ...signerOpts,
+      ...(crossChain.party !== undefined ? { expectedPayTo: crossChain.party } : {}),
+    });
+    paying = async (input, init) => {
+      const payer = makeCrossChainPayer({
+        service: crossChain,
+        payer: wallet.party,
+        paying: (transport) => wrapFetchWithCantonPayment(transport, serviceSigner, clientOpts),
+        fetch: fetchUa,
+        expectedPayTo: opts.expectedPayTo,
+        onPayment: opts.onCrossChainPayment,
+        rebuys: opts.maxPaymentRetries === 0 ? 0 : crossChain.rebuys,
+      });
+      try {
+        return await wrapFetchWithCantonPayment(fetchUa, signer, { ...payingOpts, payElsewhere: payer.payElsewhere })(input, init);
+      } catch (err) {
+        throw payer.explain(err);
+      }
+    };
+  }
 
   // Probe first WITHOUT the lock — only a request that actually challenges 402
   // enters the per-wallet queue, so non-paid traffic is never delayed. An
@@ -341,9 +385,29 @@ export async function makePayingFetchForWallet(
       selectRequirements ? { selectRequirements } : {}
     );
     // Only serialize when we cannot determine the method (fail-safe). A
-    // recognized no-nonce method (transfer-factory) skips the lock.
-    const needsSerialization = method === undefined;
+    // recognized no-nonce method (transfer-factory) skips the lock, and so does
+    // a payment on another network: what this wallet signs for it is a
+    // transfer-factory one.
+    const needsSerialization = method === undefined && !(crossChain && takesUsdcElsewhere(probe));
     if (!needsSerialization) return paying(input, init);
     return withPayLock(lockHome, () => paying(input, init));
   };
+}
+
+/** A JSON body goes out as JSON unless a content type is set: fetch labels a
+ *  string body text/plain, and an API that reads JSON refuses that after the
+ *  payment has settled. */
+export function withJsonContentType(
+  headers: Record<string, string> | undefined,
+  body: string | undefined
+): Record<string, string> | undefined {
+  if (body === undefined) return headers;
+  if (headers && Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) return headers;
+  try {
+    const v: unknown = JSON.parse(body);
+    if (typeof v !== "object" || v === null) return headers;
+  } catch {
+    return headers;
+  }
+  return { ...headers, "content-type": "application/json" };
 }

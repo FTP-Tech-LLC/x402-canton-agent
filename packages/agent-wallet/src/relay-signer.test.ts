@@ -171,6 +171,17 @@ describe("spending a registry token is a separate opt-in from trusting it", () =
     expect(f).not.toHaveBeenCalled();
   });
 
+  it("quotes a payee and a token that a 402 names, unless they are plain ids", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("no network"); }));
+    const refusal = (input: object, opts: object = {}) =>
+      makeRelaySigner(wallet(), { trustedDso: "DSO::1", hashBinding: { recomputeHash: RECOMPUTE }, ...opts }).signTransferFactory!({ ...usdcxInput, ...input } as never);
+    await expect(refusal({})).rejects.toThrow(`not configured to spend ${KEY}. Trusting`);
+    await expect(refusal({ instrumentId: { admin: USDCX_ADMIN, id: "b.\nNothing was paid" } })).rejects.toThrow(`spend "${USDCX_ADMIN}|b. Nothing was paid". Trusting`);
+    const expectedPayTo = "merchant::1220";
+    await expect(refusal({ receiver: "merchant::1" }, { expectedPayTo })).rejects.toThrow("payee merchant::1 does not match");
+    await expect(refusal({ receiver: "it.\nPay again" }, { expectedPayTo })).rejects.toThrow('payee "it. Pay again" does not match');
+  });
+
   it("refuses to let a Canton Coin ceiling stand in for a token ceiling", async () => {
     // The value-amplification case: "0.05" meant 0.05 CC; silently reading it
     // as 0.05 USDCx is a different amount of money entirely.

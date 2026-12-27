@@ -12,8 +12,13 @@ export const MAX_LISTED = 25;
 
 type Accept = CatalogEntry["accepts"][number];
 
+/** A longer URL is cut in an entry. */
+export const MAX_URL = 300;
+
+/** What a reader does not see: zero-width, bidi, tags. */
+const HIDDEN = /[\p{Cf}\p{Default_Ignorable_Code_Point}]+/gu;
 const clean = (s: string, max: number): string => {
-  const t = s.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  const t = s.replace(HIDDEN, "").replace(/[\p{Cc}\s]+/gu, " ").trim();
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
 };
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() !== "" ? v : undefined);
@@ -63,7 +68,7 @@ export function priceOf(a: Accept, symbols?: ReadonlyMap<string, string>): strin
  * request, so a call an agent gets wrong (no query, a body in the wrong shape)
  * is still paid; these lines are what it needs to get it right the first time.
  */
-function callLines(e: CatalogEntry): string[] {
+function callLines(e: Pick<CatalogEntry, "metadata">): string[] {
   const m = e.metadata ?? {};
   const ex = typeof m.example === "object" && m.example !== null ? (m.example as Record<string, unknown>) : {};
   const lines: string[] = [];
@@ -110,6 +115,29 @@ function schemaFields(schema: unknown): string[] {
     .map(([k, v]) => `${k} (${v})`);
 }
 
+/** One numbered entry: what it is called, where it is, its price, what it says it does and how to call it. */
+export function entryLines(
+  n: number,
+  e: {
+    title: string;
+    method?: string | undefined;
+    resource: string;
+    price: string;
+    description?: string | undefined;
+    metadata?: Record<string, unknown> | undefined;
+  }
+): string[] {
+  return [
+    `${n}. ${clean(e.title, 120)}`,
+    `   ${e.method ? `${clean(e.method, 10).toUpperCase()} ` : ""}${clean(e.resource, MAX_URL)}`,
+    `   price: ${e.price}`,
+    ...(e.description ? [`   ${clean(e.description, 300)}`] : []),
+    ...callLines(e.metadata ? { metadata: e.metadata } : {}),
+  ];
+}
+
+export const NO_MATCH = "No catalogue entry matches.";
+
 export interface CatalogFilter {
   /** Words that must all appear in the URL, title, description or tags. */
   query?: string | undefined;
@@ -128,7 +156,7 @@ export function formatCatalog(entries: readonly CatalogEntry[], f: CatalogFilter
   });
   if (hits.length === 0) {
     return (
-      `No catalogue entry matches. ${entries.length} ${entries.length === 1 ? "entry is" : "entries are"} ` +
+      `${NO_MATCH} ${entries.length} ${entries.length === 1 ? "entry is" : "entries are"} ` +
       "listed in total; call find_paid_apis without filters to see them."
     );
   }
@@ -142,21 +170,12 @@ export function formatCatalog(entries: readonly CatalogEntry[], f: CatalogFilter
     // The catalogue flags an API whose price depends on the request (e.g. an
     // LLM priced by tokens): its listed amount is only where the price starts.
     const dyn = e.metadata?.priceDynamic === true;
-    const method = e.method ? `${clean(e.method, 10).toUpperCase()} ` : "";
-    lines.push(
-      "",
-      `${i + 1}. ${clean(titleOf(e), 120)}`,
-      `   ${method}${clean(e.resource, 300)}`,
-      `   price: ${
-        prices.length
-          ? dyn
-            ? `from ${prices.join(" or ")} (depends on the request; the 402 sets it)`
-            : prices.join(" or ")
-          : "set by its 402 answer"
-      }`
-    );
-    if (e.description) lines.push(`   ${clean(e.description, 300)}`);
-    lines.push(...callLines(e));
+    const price = !prices.length
+      ? "set by its 402 answer"
+      : dyn
+        ? `from ${prices.join(" or ")} (depends on the request; the 402 sets it)`
+        : prices.join(" or ");
+    lines.push("", ...entryLines(i + 1, { ...e, title: titleOf(e), price }));
   });
   if (hits.length > MAX_LISTED) lines.push("", `${hits.length - MAX_LISTED} more; narrow the list with query.`);
   return lines.join("\n");

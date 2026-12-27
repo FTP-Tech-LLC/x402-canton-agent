@@ -17,7 +17,7 @@ export interface PolicyLedger {
   spentTodayCC: number;
   lifetimeOutCC: number;
   lifetimeClaimedCC: number;
-  /** USDCx counted against today's USDCx cap (UTC day, its own reset).
+  /** USDCx and USDC counted against today's USDCx cap (UTC day, its own reset).
    *  Absent reads as 0: ledgers from before USDCx payments have none. */
   spentTodayUSDCx?: number | undefined;
 }
@@ -37,8 +37,8 @@ export interface PolicyLedgerStore {
    *  shows it on the account page). Best effort: a failed write never fails
    *  the money move it describes. */
   recordOperation?(op: OperationRecord, now: number): Promise<void>;
-  /** Count USDCx against today's USDCx cap. A store without it cannot take
-   *  USDCx payments: `pay` refuses them rather than leave them uncounted. */
+  /** Count USDCx or USDC against today's USDCx cap. A store without it cannot
+   *  take such payments: `pay` refuses them rather than leave them uncounted. */
   recordOutboundUSDCx?(amount: number, now: number): Promise<void>;
 }
 
@@ -383,7 +383,7 @@ export function recordClaimedHighWater(
   }
 }
 
-/** Count USDCx against today's USDCx cap. Only the `usdcx` object changes. */
+/** Count USDCx or USDC against today's USDCx cap. Only the `usdcx` object changes. */
 export function recordOutboundUSDCx(home: string, amount: number, now: number): void {
   if (!(amount > 0)) return;
   const l = readLedgerFile(home, now);
@@ -402,10 +402,10 @@ export function usdcxSpentToday(ledger: PolicyLedger): number {
 }
 
 /**
- * The most one USDCx payment may be signed for: the USDCx per-payment cap or
- * what is left of today's USDCx cap, whichever is smaller. undefined when
- * either cap is unset, which means no USDCx payments at all; 0 when today's
- * counter is not a number (usdcxSpentToday).
+ * The most one payment in USDCx or USDC may be signed for: the USDCx
+ * per-payment cap or what is left of today's USDCx cap, whichever is smaller.
+ * undefined when either cap is unset, which means no such payments at all; 0
+ * when today's counter is not a number (usdcxSpentToday).
  */
 export function usdcxPayCeiling(policy: SpendPolicy, ledger: PolicyLedger): number | undefined {
   if (policy.usdcxMaxPerTx === undefined || policy.usdcxDailyCap === undefined) return undefined;
@@ -414,23 +414,23 @@ export function usdcxPayCeiling(policy: SpendPolicy, ledger: PolicyLedger): numb
   return Math.max(0, Math.min(policy.usdcxMaxPerTx, policy.usdcxDailyCap - spent));
 }
 
-/** Pre-call gate for a USDCx payment. Returns the ceiling to hand the signer
- *  (always > 0); throws PolicyError when there is none. */
-export function assertUsdcxPayAllowed(policy: SpendPolicy, ledger: PolicyLedger): number {
+/** Pre-call gate for a payment in USDCx or USDC. Returns the ceiling to hand the
+ *  signer (always > 0); throws PolicyError when there is none. */
+export function assertUsdcxPayAllowed(policy: SpendPolicy, ledger: PolicyLedger, token = "USDCx"): number {
   const ceiling = usdcxPayCeiling(policy, ledger);
   if (ceiling === undefined) {
     throw new PolicyError(
-      "pay in USDCx blocked: the owner has not set both USDCx caps " +
+      `pay in ${token} blocked: the owner has not set both USDCx caps ` +
         "(--usdcx-max-per-tx and --usdcx-daily-cap). An unset cap is not \"no cap\"."
     );
   }
   if (!(ceiling > 0)) {
     throw new PolicyError(
       policy.usdcxMaxPerTx === 0
-        ? "pay in USDCx blocked: the USDCx per-payment cap is 0."
+        ? `pay in ${token} blocked: the USDCx per-payment cap is 0.`
         : !Number.isFinite(usdcxSpentToday(ledger))
-          ? "pay in USDCx blocked: today's USDCx spending could not be read, so the daily USDCx cap counts as reached."
-          : `pay in USDCx blocked: daily USDCx cap ${policy.usdcxDailyCap} already reached (spent ${ledger.spentTodayUSDCx ?? 0} today).`
+          ? `pay in ${token} blocked: today's USDCx spending could not be read, so the daily USDCx cap counts as reached.`
+          : `pay in ${token} blocked: daily USDCx cap ${policy.usdcxDailyCap} already reached (spent ${ledger.spentTodayUSDCx ?? 0} today).`
     );
   }
   return ceiling;

@@ -216,6 +216,12 @@ export function explainRelayFailure(body: string): string | undefined {
       `${cmd ?? "canton-agent-wallet merge"} — then retry. Nothing was charged.`
     );
   }
+  if (/"insufficient_holdings"/.test(body)) {
+    return (
+      "the wallet holds too little of this token for the payment, so it was not signed and nothing was charged for it. " +
+      "Check the balance and fund the wallet, or pay with another token it holds."
+    );
+  }
   const expired = /deadline\s+'TransferPreapproval\.expiresAt'\s+at\s+([0-9T:.+-]+Z)/.exec(body);
   if (expired) {
     return (
@@ -733,7 +739,8 @@ export class RelayClient {
   }
   /** REGISTRY (non-Amulet, e.g. USDCx) self-preapproval, step 1 — the relay
    *  fetches the registry operator and builds the CreateCommand for the wallet's
-   *  own `Utility.Registry.App.V0.Model.TransferPreapproval`. The wallet then
+   *  own `Utility.Registry.App.V0.Model.TransferPreapproval` (for Circle's USDC,
+   *  the call of Circle's factory: no operator). The wallet then
    *  verify-before-signs (assertPreparedRegistrySelfPreapproval) and commits via
    *  the SAME `preapprovalSelfCommit` route. */
   preapprovalRegistrySelfPrepare(party: string, instrumentId: { admin: string; id: string }) {
@@ -742,7 +749,7 @@ export class RelayClient {
       hash: string;
       synchronizerId: string;
       party: string;
-      operator: string;
+      operator?: string;
     }>("POST", "/v1/wallet/preapproval/registry/self/prepare", {
       party,
       instrumentId,

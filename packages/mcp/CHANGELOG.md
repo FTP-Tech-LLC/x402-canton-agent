@@ -1,5 +1,29 @@
 # @ftptech/canton-x402-mcp
 
+## 2.14.0
+
+### Minor Changes
+
+- Uses `@ftptech/canton-agent-wallet` 2.17.0.
+- `pay` pays APIs that take only USDC on Base or Solana, under the same limits. The answer and the history name the
+  Canton transaction.
+- `find_paid_apis` with `query` also searches Coinbase's public x402 Bazaar for such APIs and shows their price in CC.
+  Not with `--allow-domains catalog`.
+- `pay` takes `max_usdcx`, the cap of one call that pays in USDCx or USDC.
+- `pay` and the history show the merchant's settlement id only when it is a Canton update id.
+
+## 2.13.0
+
+### Minor Changes
+
+- Uses `@ftptech/canton-agent-wallet` 2.16.0.
+- `pay` takes `asset: "USDC"`, the USDC that Circle issues on Canton. USDC and USDCx count against the same caps,
+  `--usdcx-max-per-tx` and `--usdcx-daily-cap`, and one daily total.
+- `get_balance` names Circle's USDC, and its line on the USDCx limits names both tokens.
+- `pay` in a token that was signed but is not in the balance yet says so and tells the agent not to pay again. Before,
+  it said "spent".
+- `pay` without `asset` names a token paid by the wallet's own consent. Before, it said 0 CC.
+
 ## 2.12.0
 
 ### Minor Changes

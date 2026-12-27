@@ -1,5 +1,28 @@
 # @ftptech/x402-canton-client
 
+## 1.7.0
+
+### Minor Changes
+
+- 8ffdc1c: `payElsewhere`: a hook for a 402 that offers nothing the signer can pay. The payload it returns is sent like one the signer signed, with the same rules after it: one payment, re-sent on a 5xx, never a second one.
+  
+  An `accepts` entry without `extra` no longer throws a `TypeError`.
+  
+  Errors quote what the seller wrote, on one line, at most 200 characters and without invisible ones; `quoted` and `quotedId` do it. `X402PaymentError.reason` has all of it when the seller refused a signed payment.
+
+## 1.6.0
+
+### Minor Changes
+
+- dbe6bf7: A signer may return `HASHING_SCHEME_VERSION_V3`, which payments in Circle's USDC need. `MERCHANT_HEADER_LIMIT` names 32 KiB as the header size a merchant needs for such a payment.
+
+### Patch Changes
+
+- Updated dependencies [dbe6bf7]
+- Updated dependencies [dbe6bf7]
+  - @ftptech/x402-canton-core@1.11.0
+  - @ftptech/x402-canton-ledger@0.6.9
+
 ## 1.5.0
 
 ### Minor Changes

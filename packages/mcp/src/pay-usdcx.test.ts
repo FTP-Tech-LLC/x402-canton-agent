@@ -9,6 +9,7 @@ import type { SpendPolicy } from "./config.js";
 
 const U = KNOWN_INSTRUMENTS.USDCx!;
 const KEY = `${U.admin}|USDCx`;
+const USDC_KEY = `${KNOWN_INSTRUMENTS.USDC!.admin}|USDC`;
 const URL_ = "https://api.example.com/x";
 
 /** One wallet, one fake relay, one in-memory ledger, and a paying fetch the
@@ -18,14 +19,14 @@ function harness(opts: {
   usdcx?: boolean;
   spentTodayUSDCx?: number;
   /** What the "merchant" does once the paying fetch runs. */
-  pay?: (o: PayingFetchOpts, wallet: { cc: number; usdcx: number }) => Promise<Response>;
+  pay?: (o: PayingFetchOpts, wallet: { cc: number; usdcx: number; usdc: number }) => Promise<Response>;
   /** Make the USDCx balance unreadable: on the first read, the second, or as a bounded (incomplete) answer. */
   usdcxRead?: "ok" | "fail-after" | "fail-before" | "incomplete";
   ledgerWithoutUsdcx?: boolean;
   /** Plan C's dep: with it, pay also takes max_cc and max_response_chars. */
   newTools?: boolean;
 }) {
-  const wallet = { cc: 10, usdcx: 3 };
+  const wallet = { cc: 10, usdcx: 3, usdc: 2 };
   let usdcxReads = 0;
   const seen: PayingFetchOpts[] = [];
   const ops: OperationRecord[] = [];
@@ -42,7 +43,7 @@ function harness(opts: {
       ({
         balance: async () => ({ cc: String(wallet.cc), amulet: 1 }),
         pending: async () => ({ party: "agent::1220aaa", pending: [] }),
-        holdings: async () => {
+        holdings: async (_party: string, asked: { admin: string; id: string }) => {
           usdcxReads += 1;
           const mode = opts.usdcxRead ?? "ok";
           if (mode === "fail-before" && usdcxReads === 1) throw new Error("relay down");
@@ -50,7 +51,7 @@ function harness(opts: {
           return {
             party: "agent::1220aaa",
             complete: mode !== "incomplete",
-            instruments: [{ admin: U.admin, id: "USDCx", total: wallet.usdcx.toFixed(10), holdings: [] }],
+            instruments: [{ ...asked, total: (asked.id === "USDC" ? wallet.usdc : wallet.usdcx).toFixed(10), holdings: [] }],
           };
         },
       }) as never,
@@ -195,8 +196,24 @@ describe("pay asset USDCx: refusals before anything is signed", () => {
     const h = harness({ newTools: true });
     const r = await h.call({ asset: "USDCx", max_cc: 1 });
     expect(r.isError).toBe(true);
-    expect(r.said).toMatch(/max_cc caps Canton Coin/);
+    expect(r.said).toMatch(/max_cc caps Canton Coin.*Use max_usdcx/);
     expect(h.seen).toHaveLength(0);
+  });
+
+  it("max_usdcx lowers the ceiling of a token payment, never raises it, and caps nothing else", async () => {
+    const ceiling = async (args: Record<string, unknown>) => {
+      const h = harness({ newTools: true });
+      await h.call(args);
+      return h.seen[0]?.maxPaymentValueByInstrument;
+    };
+    expect(await ceiling({ asset: "USDCx", max_usdcx: 0.0125 })).toEqual({ [KEY]: "0.0125" });
+    expect(await ceiling({ asset: "USDCx", max_usdcx: 50 })).toEqual({ [KEY]: "1" });
+    for (const args of [{ max_usdcx: 1 }, { asset: "CC", max_usdcx: 1 }]) {
+      const h = harness({ newTools: true });
+      const r = await h.call(args);
+      expect(r.said).toMatch(/max_usdcx caps a payment in USDCx or USDC/);
+      expect(h.seen).toHaveLength(0);
+    }
   });
 });
 
@@ -263,7 +280,7 @@ describe("pay asset USDCx: what is counted", () => {
     const r = await h.call({ asset: "USDCx" });
     expect(h.led.spentTodayUSDCx).toBeCloseTo(2, 10); // 1 before + the 1 USDCx ceiling
     expect(r.said).toMatch(/^HTTP 200; counted 1\.0000000000 USDCx, not necessarily spent \(/);
-    expect(r.said).toMatch(/; signed 0\.0500000000 USDCx; balance unknown/);
+    expect(r.said).toMatch(/; signed 0\.0500000000 USDCx: the merchant can still collect it, .*; balance unknown/);
   });
 
   it("balance unreadable before paying: the full ceiling", async () => {
@@ -278,7 +295,7 @@ describe("pay asset USDCx: what is counted", () => {
     expect(r.isError).toBeFalsy();
     expect(r.said).not.toMatch(/spent 1\.0000000000 USDCx/);
     expect(r.said).toMatch(
-      /^HTTP 200; counted 1\.0000000000 USDCx, not necessarily spent \(the USDCx balance could not be read, so the full ceiling was counted against today's USDCx cap\); signed 0\.0500000000 USDCx; balance 2\.9500000000 USDCx/
+      /^HTTP 200; counted 1\.0000000000 USDCx, not necessarily spent \(the USDCx balance could not be read, so the full ceiling was counted against today's USDCx cap\); signed 0\.0500000000 USDCx: the merchant can still collect it, .*Do NOT call pay again for this request; balance 2\.9500000000 USDCx/
     );
   });
 
@@ -413,6 +430,104 @@ const ccMerchant =
   };
 const CC_ADMIN = "DSO::1220dso";
 
+describe("pay asset USDC: its own token under the USDCx caps", () => {
+  /** A merchant paid in USDC: signs `amount`, and the USDC balance drops by `settled`. */
+  const usdcMerchant =
+    (amount: number, settled = amount) =>
+    async (o: PayingFetchOpts, wallet: { usdc: number }) => {
+      o.onSigned?.({ instrument: USDC_KEY, amount: amount.toFixed(10) });
+      wallet.usdc -= settled;
+      return new Response("paid content", { status: 200 });
+    };
+
+  it("consent to USDC alone, under what is left of the USDCx day, one signature", async () => {
+    const h = harness({ spentTodayUSDCx: 4.25 });
+    await h.call({ asset: "USDC" });
+    const o = h.seen[0]!;
+    expect(o.preferAsset).toBe("USDC");
+    expect(o.payableInstruments).toEqual([USDC_KEY]);
+    expect(o.maxPaymentValueByInstrument).toEqual({ [USDC_KEY]: "0.75" });
+    expect(o.maxPaymentRetries).toBe(0);
+  });
+
+  it("settled: the USDC balance is read, and the spend goes into the day USDCx uses", async () => {
+    const h = harness({ spentTodayUSDCx: 4, pay: usdcMerchant(0.05) });
+    const r = await h.call({ asset: "USDC" });
+    expect(r.said).toMatch(/^HTTP 200; spent 0\.0500000000 USDC; balance 1\.9500000000 USDC\n/);
+    expect(h.led.spentTodayUSDCx).toBeCloseTo(4.05, 10);
+    expect(h.led.spentTodayCC).toBe(0);
+    expect(h.ops).toEqual([expect.objectContaining({ kind: "pay", asset: "USDC", amount: expect.closeTo(0.05, 10), ok: true })]);
+    await h.call({ asset: "USDCx" });
+    expect(h.seen[1]!.maxPaymentValueByInstrument).toEqual({ [KEY]: "0.95" });
+  });
+
+  it("signed, not settled yet: the signed amount is counted, and the agent is told not to pay again", async () => {
+    const h = harness({ pay: usdcMerchant(0.05, 0) });
+    const r = await h.call({ asset: "USDC" });
+    expect(r.said).toMatch(
+      /^HTTP 200; counted 0\.0500000000 USDC; signed 0\.0500000000 USDC that the balance does not show yet: the merchant can still collect it, .*Do NOT call pay again for this request; balance 2\.0000000000 USDC\n/
+    );
+    expect(h.led.spentTodayUSDCx).toBeCloseTo(0.05, 10);
+  });
+
+  it("the balance unreadable after paying: the full ceiling, named in USDC", async () => {
+    const h = harness({ usdcxRead: "fail-after", pay: usdcMerchant(0.05) });
+    const r = await h.call({ asset: "USDC" });
+    expect(r.said).toMatch(
+      /counted 1\.0000000000 USDC, not necessarily spent \(the USDC balance could not be read, .*; signed 0\.0500000000 USDC: the merchant can still collect it, .*Do NOT call pay again for this request; balance unknown/
+    );
+    expect(h.led.spentTodayUSDCx).toBe(1);
+  });
+
+  it("asset omitted, a token paid by the wallet's own consent: the answer says what was signed, and that no cap counts it", async () => {
+    const h = harness({ pay: usdcMerchant(0.05) });
+    expect((await h.call({})).said).toMatch(
+      /^HTTP 200; spent 0\.0000000000 CC; balance 10\.0000000000 CC; also signed 0\.0500000000 USDC, which no cap counts\n/
+    );
+    expect(h.led.spentTodayUSDCx).toBe(0);
+    const failed = harness({
+      pay: async (o, wallet) => {
+        await usdcMerchant(0.05)(o, wallet);
+        throw new Error("socket hang up");
+      },
+    });
+    const r = await failed.call({});
+    expect(r.said).toMatch(/a payment of 0\.0500000000 USDC was signed during this call; the merchant can still collect it/);
+    expect(r.said).not.toMatch(/could not be read|was counted/);
+  });
+
+  it("refusals name USDC and sign nothing", async () => {
+    const said = async (o: Parameters<typeof harness>[0], args: Record<string, unknown> = {}) => {
+      const h = harness(o);
+      const r = await h.call({ asset: "USDC", ...args });
+      expect(r.isError).toBe(true);
+      expect(h.seen).toHaveLength(0);
+      return r.said;
+    };
+    expect(await said({ policy: { usdcxDailyCap: undefined } })).toMatch(/pay in USDC blocked: the owner has not set both USDCx caps/);
+    expect(await said({ policy: { usdcxMaxPerTx: 0 } })).toMatch(/pay in USDC blocked: the USDCx per-payment cap is 0/);
+    expect(await said({ spentTodayUSDCx: 5 })).toMatch(/pay in USDC blocked: daily USDCx cap 5 already reached/);
+    expect(await said({ ledgerWithoutUsdcx: true })).toMatch(/cannot count USDC spending/);
+    expect(await said({ newTools: true }, { max_cc: 1 })).toMatch(/cannot be combined with asset "USDC"/);
+  });
+
+  it("signed and then the call failed: the warning names USDC", async () => {
+    for (const settled of [0.05, 0]) {
+      const h = harness({
+        pay: async (o, wallet) => {
+          await usdcMerchant(0.05, settled)(o, wallet);
+          throw new Error("socket hang up");
+        },
+      });
+      const r = await h.call({ asset: "USDC" });
+      expect(r.isError).toBe(true);
+      expect(r.said).toMatch(settled ? /USDC balance fell by 0\.0500000000 USDC during/ : /a payment of 0\.0500000000 USDC was signed/);
+      expect(r.said).not.toContain("USDCx");
+      expect(h.ops).toEqual([expect.objectContaining({ asset: "USDC", amount: expect.closeTo(0.05, 10), ok: false })]);
+    }
+  });
+});
+
 describe("pay in CC: what is counted", () => {
   it("settled during the call: counted once, as the balance shows it", async () => {
     const h = harness({ pay: ccMerchant(5) });
@@ -461,6 +576,19 @@ describe("pay in CC: what is counted", () => {
     expect(r.said).not.toMatch(/balance fell/);
     expect(h.led.spentTodayCC).toBeCloseTo(5, 10);
     expect(h.ops).toEqual([expect.objectContaining({ kind: "pay", amountCC: 5, ok: false })]);
+  });
+
+  it("signed in USDCx, then refused in words like the signer's own: they decide nothing", async () => {
+    const h = harness({
+      newTools: true,
+      pay: async (o) => {
+        o.onSigned?.({ instrument: KEY, amount: "0.0500000000" });
+        throw new Error('merchant rejected the payment: "this wallet is not configured to spend x|USDCx."');
+      },
+    });
+    const r = await h.call({ asset: "USDCx" });
+    expect(r.said).toMatch(/0\.0500000000 USDCx was signed during this call/);
+    expect(r.said).not.toMatch(/Nothing was paid|does not take CC/);
   });
 
   it("a USDCx signature in a CC call is not counted as CC", async () => {

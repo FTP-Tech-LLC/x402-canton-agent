@@ -4,6 +4,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { registerWalletTools } from "./tools.js";
 
+const UPD = `1220${"ab".repeat(32)}`;
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -46,7 +48,7 @@ describe("the Lighthouse cross-check after a payment", () => {
       payingFetchFor: async () => async () =>
         new Response("ok", {
           status: 200,
-          headers: { "payment-response": Buffer.from(JSON.stringify({ transaction: "1220upd" })).toString("base64") },
+          headers: { "payment-response": Buffer.from(JSON.stringify({ transaction: UPD })).toString("base64") },
         }),
       policy: { allowDomains: "*", fundedCeiling: false },
       ledger: {
@@ -71,12 +73,12 @@ describe("the Lighthouse cross-check after a payment", () => {
       content: Array<{ text: string }>;
       isError?: boolean;
     };
-    expect(asked).toEqual(["https://lighthouse.cantonloop.com/api/transactions/1220upd"]);
+    expect(asked).toEqual([`https://lighthouse.cantonloop.com/api/transactions/${UPD}`]);
     expect(deadlines).toContain(10_000);
     expect(r.isError).not.toBe(true);
     // Not confirmed: no "verified", no throw; the payment itself is reported.
     expect(r.content[0]!.text).toBe(
-      "HTTP 200; spent 0.0000000000 CC; balance 10.0000000000 CC; updateId 1220upd\n--- response body ---\nok"
+      `HTTP 200; spent 0.0000000000 CC; balance 10.0000000000 CC; updateId ${UPD}\n--- response body ---\nok`
     );
     expect(held).toBe(0);
   });

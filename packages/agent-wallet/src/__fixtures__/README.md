@@ -129,3 +129,32 @@ registrar's own validator (same namespace).
 throwaway key (nothing was allocated), 2026-12-01. The relay's own participant alone hosts the party:
 threshold 1, permission CONFIRMATION, no onboarding flag, party_signing_keys with the key. The MainNet
 single-host check is written against it.
+
+## `mainnet-usdcx-transfer-eventlog.b64`
+
+The payment of `mainnet-usdcx-transfer-preapproval.b64` (`usdcx-merchant` pays
+`devilXXX` 0.001 USDCx) prepared again on MainNet on 2026-12-22 and never
+signed. Since the registry's upgrade it carries two `EventLog_HoldingsChange`
+exercises on `Utility.Registry.Holding.V0.Holding:Holding`.
+
+## `circle-usdc-*.b64`, `circle-usdc.json`
+
+Transactions in Circle's USDC, prepared on 2026-12-23 by a local Canton 3.7.5
+participant that ran Circle's released `circle-stablecoin` 0.1.2 package
+(`dars/releases/mainnet` of circlefin/stablecoin-canton). NOT MainNet captures:
+the parties, the admin among them, are local, each in a namespace of its own as
+on MainNet, and the `CircleStablecoinState` contract was given as many parties
+and signer keys as MainNet's has, since it makes most of the size.
+
+`circle-usdc.json` holds the parties and, per file, the hash the participant
+returned (hashing scheme V3; V2 is refused for these) and the preparation time.
+
+| file | shape |
+|---|---|
+| `direct` | payer pays the merchant 0.01, memo `order-1`, change back to the payer |
+| `direct-exact` | the same for a whole holding of 5.5, no change |
+| `offer` | 0.5 to a party without a preapproval |
+| `accept` | that party takes the offer |
+| `withdraw-expired` | the payer takes back an offer past its deadline |
+| `self`, `self-no-preapproval` | a merge, with and without a preapproval of one's own |
+| `preapproval-create`, `preapproval-exists` | `PreapprovalFactory_CreatePreapproval`, the first and a repeated call |

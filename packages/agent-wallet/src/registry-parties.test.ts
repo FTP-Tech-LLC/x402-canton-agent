@@ -139,6 +139,16 @@ describe("KNOWN_INSTRUMENTS", () => {
     expect(KNOWN_INSTRUMENTS.eXAU?.id).toBe("eXAU");
     expect(KNOWN_INSTRUMENTS.eXAU?.admin).toMatch(/^ember-gold::1220/);
   });
+
+  it("keeps Circle's USDC and USDCx apart, and trusts the USDC admin alone", () => {
+    const { USDC, USDCx } = KNOWN_INSTRUMENTS;
+    expect(USDC).toEqual({
+      admin: "usdc-admin::1220c1db488129c2daccd3c272d176a80a5b4b06e0079d6c0f2c4068bbba53019b75",
+      id: "USDC",
+    });
+    expect(USDC!.admin).not.toBe(USDCx!.admin);
+    expect([...resolveTrustedRegistryParties(USDC!.admin, {})]).toEqual([USDC!.admin]);
+  });
 });
 
 describe("resolveSwapSymbol", () => {
@@ -156,12 +166,14 @@ describe("resolveSwapSymbol", () => {
     });
     // canonical casing is preserved even when the input casing differs
     expect(resolveSwapSymbol("CETH").symbol).toBe("cETH");
+    expect(resolveSwapSymbol("usdc").symbol).toBe("USDC");
+    expect(resolveSwapSymbol("usdcx").symbol).toBe("USDCx");
     expect(resolveSwapSymbol("cbtc").symbol).toBe("CBTC");
   });
 
   it("returns unknown for an unrecognized symbol — never a silent CC fallback", () => {
-    // The classic footgun: USDC (missing the trailing x) must NOT resolve to CC.
-    expect(resolveSwapSymbol("USDC")).toEqual({ kind: "unknown" });
+    // The classic footgun: a typo for USDCx must NOT resolve to CC.
+    expect(resolveSwapSymbol("USDX")).toEqual({ kind: "unknown" });
     expect(resolveSwapSymbol("NOPEx")).toEqual({ kind: "unknown" });
   });
 });

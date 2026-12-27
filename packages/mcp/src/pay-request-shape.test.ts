@@ -2,7 +2,8 @@ import { describe, it, expect } from "vitest";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { registerWalletTools, withJsonContentType, type WalletToolDeps } from "./tools.js";
+import { withJsonContentType } from "@ftptech/canton-agent-wallet";
+import { registerWalletTools, type WalletToolDeps } from "./tools.js";
 
 /**
  * What pay sends and what it says after an API refused a paid request: an API
@@ -24,7 +25,7 @@ function harness(o: { status?: number; balances?: string[]; signs?: string; newT
       // A transfer signed for the merchant (what the real signer reports).
       if (o.signs) opts.onSigned?.({ instrument: "DSO::1220dso|Amulet", amount: o.signs });
       const headers: Record<string, string> = o.settlement
-        ? { "PAYMENT-RESPONSE": Buffer.from(JSON.stringify({ success: true, transaction: "1220set" })).toString("base64") }
+        ? { "PAYMENT-RESPONSE": Buffer.from(JSON.stringify({ success: true, transaction: `1220${"5e".repeat(32)}` })).toString("base64") }
         : {};
       return new Response('{"error":"amountIn is required"}', { status: o.status ?? 200, headers });
     },

@@ -24,8 +24,8 @@ export const REAL_PREPARED_B64 = readFileSync(
 type Tx = NonNullable<PreparedTransaction["transaction"]>;
 type TxNode = Tx["nodes"][number];
 
-function decode(): PreparedTransaction {
-  return PreparedTransaction.fromBinary(Buffer.from(REAL_PREPARED_B64, "base64"));
+function decode(b64 = REAL_PREPARED_B64): PreparedTransaction {
+  return PreparedTransaction.fromBinary(Buffer.from(b64, "base64"));
 }
 
 function encode(prepared: PreparedTransaction): string {
@@ -63,9 +63,9 @@ export function nodeBody(prepared: PreparedTransaction, id: string) {
   throw new Error(`node ${id} has no template`);
 }
 
-/** The real transaction with `change` applied to its decoded form, base64. */
-export function mutated(change: (prepared: PreparedTransaction) => void): string {
-  const prepared = decode();
+/** The real transaction (or `b64`) with `change` applied to its decoded form, base64. */
+export function mutated(change: (prepared: PreparedTransaction) => void, b64?: string): string {
+  const prepared = decode(b64);
   change(prepared);
   return encode(prepared);
 }

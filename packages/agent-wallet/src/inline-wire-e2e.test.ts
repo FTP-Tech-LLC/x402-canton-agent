@@ -24,7 +24,7 @@ import {
 } from "@ftptech/x402-canton-core";
 import { makeRelaySigner } from "./relay-signer.js";
 import { generateAgentKey } from "./keys.js";
-import { buildPrepared } from "./_prepared-fixture.js";
+import { buildPrepared, paymentTail, transferTail } from "./_prepared-fixture.js";
 import type { AgentWallet } from "./store.js";
 
 const key = generateAgentKey();
@@ -45,6 +45,7 @@ const PREPARED = buildPrepared({
   id: "Amulet",
   // The DSO is pinned: its factory must be among the input contracts.
   rootInput: [DSO],
+  transferExtra: transferTail(paymentTail()),
 });
 /** BASE64 — the shape Canton's interactive-submission prepare really returns.
  *  Writing hex here would make this suite agree with the bug it exists to

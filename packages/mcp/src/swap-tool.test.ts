@@ -481,9 +481,9 @@ describe("swap tool", () => {
   });
 
   it("an unknown symbol fails closed with nothing quoted, executed, or paid", async () => {
-    const r = await swap(open, { in: "USDC", out: "CC", amount: "5" });
+    const r = await swap(open, { in: "USDX", out: "CC", amount: "5" });
     expect(r.isError).toBe(true);
-    expect(r.text).toMatch(/in "USDC" is not a known instrument/);
+    expect(r.text).toMatch(/in "USDX" is not a known instrument/);
     expect(calls.resolveTicket).toHaveLength(0);
     expect(calls.execute).toHaveLength(0);
   });

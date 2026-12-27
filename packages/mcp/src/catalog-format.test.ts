@@ -99,7 +99,7 @@ describe("formatCatalog", () => {
     expect(out).toContain("a wrong call is still paid");
   });
 
-  it("reads a JSON Schema inputSchema, never shows a cut body, and drops control characters", () => {
+  it("reads a JSON Schema inputSchema, never shows a cut body, and drops what a reader does not see", () => {
     const out = formatCatalog([
       {
         ...LIVE[0]!,
@@ -111,14 +111,14 @@ describe("formatCatalog", () => {
             required: ["q"],
             properties: { q: { type: "string", description: "the question" }, n: { type: "integer" } },
           },
-          example: { body: { q: "x".repeat(400), n: 1 }, note: "ok\u001b[2Jcleared" },
+          example: { body: { q: "x".repeat(400), n: 1 }, note: "co\u00adop\u001b[2Jcleared" },
         },
       },
     ]);
     expect(out).toContain("   fields: q (string, required, the question); n (integer)");
     expect(out).not.toContain("$schema");
     expect(out).toContain("   body (JSON): too long to show here; its fields: q, n");
-    expect(out).toContain("   note: ok [2Jcleared");
+    expect(out).toContain("   note: coop [2Jcleared");
     expect(out).not.toContain("\u001b");
   });
 

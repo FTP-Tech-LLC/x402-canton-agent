@@ -21,10 +21,14 @@
  *                                transfer-factory path — SELF-provisions the
  *                                merchant's own preapproval so x402 CC payments
  *                                settle in one round-trip. --status just checks.
- *   pay [--relay-url <url>] [--asset <symbol>] [--max <amount>] [--pay-to <party>] <url>  fetch a URL, auto-paying any
+ *   pay [--relay-url <url>] [--asset <symbol>] [--max <amount>] [--pay-to <payee>]
+ *       [--method <m>] [--header "<name>: <value>"] [--data <body>] <url>
+ *                                send a request, auto-paying any
  *                                x402 402 challenge; --asset prefers that
  *                                instrument (e.g. USDCx) when the 402 offers
- *                                several, else the first compatible entry
+ *                                several, else the first compatible entry. A
+ *                                seller that takes only USDC on Base or Solana
+ *                                is paid through FTP's service, for CC or USDCx
  *   withdraw --to <p>            send CC back out (--amount <cc> for a partial amount;
  *                                --memo <text> sets the transfer reason, where an
  *                                exchange reads the deposit tag)
@@ -79,6 +83,7 @@ import { rehostCommand } from "./rehost/command.js";
 import type { StarterGrantResult } from "./starter-grant.js";
 import { loadWallet, loadWalletRaw, saveWallet, walletPath, type AgentWallet } from "./store.js";
 import { agentKeyFromPrivatePem, readSignerFromWallet } from "./keys.js";
+import { describeCrossChainPayment, isNothingPaid, resolveCrossChain, type CrossChainPayment } from "./cross-chain.js";
 import { makePayingFetch } from "./pay.js";
 import { RelayClient, isHoldingsExceedNodeLimitError } from "./relay-client.js";
 import {
@@ -134,7 +139,9 @@ import {
   createHint,
   TRANSFER_REASON_KEY,
   preapprovalMode,
+  payArgsError,
   payLimits,
+  payRequest,
   paidNotServed,
   PAID_NOT_SERVED_EXIT_CODE,
   preapprovalInstrumentId,
@@ -143,6 +150,40 @@ import {
 import { resolveTrustedDsoParty } from "./trusted-dso.js";
 
 const API_KEY = process.env.CANTON_AGENT_API_KEY;
+
+const USAGE = `canton-agent-wallet <command> [options]
+
+  create [--hint <name>]           make the wallet
+  address                          print its party id
+  balance                          what it holds
+  claim                            accept incoming transfers
+
+  pay [options] <url>              send a request and pay its 402
+    --max <n>                      the most it may cost, in CC or in the token of --asset
+    --asset <symbol>               pay in this token: CC, or one the wallet may pay in, such as USDCx
+    --pay-to <payee>               pay nobody else: a party id, or an address on Base or Solana
+    --method <m>                   GET, or POST when there is --data
+    --header "<name>: <value>"     can be repeated
+    --data <body>                  a JSON body is sent as JSON
+    exits ${PAID_NOT_SERVED_EXIT_CODE} when a payment was signed and the request did not succeed: do not pay again for it
+
+  withdraw --to <party> [--amount <n>] [--memo <text>] [--admin <registrar> --id <instrument>]
+                                   without --amount it sends the full balance
+  swap --in <SYM> --out <SYM> --amount <n> [--venue cantex|tradecraft|auto] [--slippage <pct>] [--direct]
+       [--no-wait] [--max-fee <cc>] [--swap-merchant <party>] [--no-preapprove]
+  tc setup|orders|status|fills|cancel|withdraw --pair <A>/<B> [...]
+  merge [--target <n>] [--batch <n>] [--max-rounds <n>] [--dry-run] [--yes]
+        [--admin <registrar> --id <instrument> | --all-tokens]
+  preapproval [--status] [--admin <DSO|registrar>] [--id <instrument>] [--operator-token <t>] [--days <n>]
+              [--expires-at <iso>] [--force]
+                                   for a merchant: let payments settle to this wallet
+  export                           print the private key
+  import [--key-file <path>] [--hint <name>]
+  set-relay <url>
+  rehost sign --help
+  version
+
+create, import and the first pay need a relay: --relay-url <url> or CANTON_AGENT_RELAY_URL.`;
 
 function fail(msg: string): never {
   console.error(msg);
@@ -173,6 +214,11 @@ async function main(): Promise<void> {
   if (proxy) console.error(`(using proxy ${proxy})`);
 
   const [cmd, ...args] = process.argv.slice(2);
+  // Before anything else: `preapproval --help` used to buy a preapproval.
+  if (cmd === undefined || ["help", "--help", "-h"].includes(cmd) || (cmd !== "rehost" && args.some((a) => a === "--help" || a === "-h"))) {
+    console.log(USAGE);
+    return;
+  }
 
   /** The relay this run talks to: `--relay-url` / CANTON_AGENT_RELAY_URL when
    *  given, else the one saved at `create`. A flag that was silently ignored
@@ -196,7 +242,7 @@ async function main(): Promise<void> {
   // A wallet whose onboarding was signed but never confirmed (a lost answer, a
   // relay that was busy) is finished before any other command runs: its key is
   // kept, and the relay is asked whether it is already active.
-  if (cmd && !["create", "import", "export", "rehost", "help", "--help", "-h", "version", "--version"].includes(cmd)) {
+  if (!["create", "import", "export", "rehost", "version", "--version"].includes(cmd)) {
     const raw = loadWalletRaw();
     if (raw?.pendingOnboarding) {
       console.error("finishing the wallet's onboarding first…");
@@ -518,7 +564,7 @@ async function main(): Promise<void> {
           "cannot resolve the instrument admin (DSO) for this network — pass --admin <DSO party> or set CANTON_AGENT_DSO_PARTY"
         );
       const relay = new RelayClient({ relayUrl: w.relayUrl, apiKey: API_KEY, readSigner: readSignerFromWallet(w) });
-      const status = await relay.preapprovalStatus(w.party, admin);
+      const status = await relay.preapprovalStatus(w.party, admin, preapprovalInstrumentId(args, admin));
       if (boolFlag(args, "--status")) {
         console.log(
           `preapproval status for ${w.party}:\n` +
@@ -610,7 +656,7 @@ async function main(): Promise<void> {
         break;
       }
       // NON-Amulet CIP-56 registry token (USDCx, …): a `--admin` that is a known/
-      // configured registry gets a Utility.Registry preapproval created with the
+      // configured registry gets that registry's preapproval created with the
       // wallet's OWN key (no fee, no operator token). `--id` names the instrument
       // (default USDCx for the USDCx registrar). Detected out-of-band via the
       // client's trusted-registry table/env, so an arbitrary --admin cannot be
@@ -685,11 +731,12 @@ async function main(): Promise<void> {
       break;
     }
     case "pay": {
+      const ignored = payArgsError(args);
+      if (ignored) return fail(ignored);
       const url = positionals(args)[0];
-      if (!url)
-        return fail(
-          "usage: canton-agent-wallet pay [--relay-url <url>] [--asset <symbol>] [--max <amount>] [--pay-to <party>] <url>"
-        );
+      if (!url) return fail("usage: canton-agent-wallet pay [options] <url>; the options: canton-agent-wallet help");
+      const request = payRequest(args);
+      if (request.kind === "error") return fail(request.message);
       // Reuse the wallet's stored relay (like claim/balance) when neither
       // --relay-url nor CANTON_AGENT_RELAY_URL is given, so an already-created
       // agent can pay without re-specifying the relay each time.
@@ -712,10 +759,17 @@ async function main(): Promise<void> {
       // That includes a 5xx the client could not resolve by re-sending the
       // same payment, which it throws as PAYMENT_UNCONFIRMED.
       let signed = false;
+      const network = existing?.network ?? resolveNetwork(args);
+      const crossChain = resolveCrossChain(process.env, network);
+      let elsewhere: CrossChainPayment | undefined;
       const f = await makePayingFetch({
         relayUrl,
-        network: existing?.network ?? resolveNetwork(args),
+        network,
         apiKey: API_KEY,
+        ...(crossChain ? { crossChain } : {}),
+        onCrossChainPayment: (p) => {
+          elsewhere = p;
+        },
         ...(preferAsset ? { preferAsset } : {}),
         ...(limits.maxPaymentValue !== undefined ? { maxPaymentValue: limits.maxPaymentValue } : {}),
         ...(limits.maxPaymentValueByInstrument !== undefined
@@ -728,16 +782,17 @@ async function main(): Promise<void> {
       });
       let res: Response;
       try {
-        res = await f(url);
+        res = await f(url, request.init);
+        if (elsewhere) console.error(describeCrossChainPayment(elsewhere, res.ok));
+        console.log(`${res.status} ${res.statusText}`);
+        console.log(await res.text());
       } catch (err) {
-        const note = paidNotServed({ signed });
+        const note = paidNotServed({ signed: signed && !isNothingPaid(err), elsewhere: elsewhere !== undefined });
         if (note === undefined) throw err;
         console.error("error:", err instanceof Error ? err.message : String(err));
         console.error(note);
         process.exit(PAID_NOT_SERVED_EXIT_CODE);
       }
-      console.log(`${res.status} ${res.statusText}`);
-      console.log(await res.text());
       let settlement: string | undefined;
       try {
         const s = readPaymentResponseHeader<{ transaction?: unknown }>(res);
@@ -745,7 +800,7 @@ async function main(): Promise<void> {
       } catch {
         // an unreadable PAYMENT-RESPONSE names no settlement
       }
-      const notServed = paidNotServed({ signed, status: res.status, ...(settlement ? { settlement } : {}) });
+      const notServed = paidNotServed({ signed, status: res.status, elsewhere: elsewhere !== undefined, ...(settlement ? { settlement } : {}) });
       if (notServed) {
         console.error(notServed);
         process.exit(PAID_NOT_SERVED_EXIT_CODE);
@@ -1164,14 +1219,12 @@ async function main(): Promise<void> {
       console.log(`relay set: ${w.relayUrl} → ${url} (${net})`);
       break;
     }
+    case "version":
+    case "--version":
+      console.log((JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version);
+      break;
     default:
-      console.error(
-        "canton-agent-wallet: create [--hint <name>] | address | balance | claim | merge [--target <n>] [--batch <n>] [--max-rounds <n>] [--dry-run] [--yes] [--admin <registrar> --id <instrument> | --all-tokens] | preapproval [--status] [--admin <DSO|registrar>] [--id <instrument>] [--operator-token <t>] [--days <n>] [--expires-at <iso>] | pay [--asset <symbol>] [--max <amount>] [--pay-to <party>] <url> | swap --in <SYM> --out <SYM> --amount <n> [--venue cantex|tradecraft|auto] [--slippage <pct>] [--direct] [--no-wait] [--max-fee <cc>] [--swap-merchant <party>] [--no-preapprove] | withdraw --to <party> [--amount <n>] [--memo <text>] [--admin <registrar> --id <instrument>] | tc setup|orders|status|fills|cancel|withdraw --pair <A>/<B> [...] | export | import | set-relay <url> | rehost sign --shape add|final|abort ... (`rehost sign --help`)\n" +
-          "  relay required for create/pay/import: --relay-url <url> or CANTON_AGENT_RELAY_URL\n" +
-          `  pay exits ${PAID_NOT_SERVED_EXIT_CODE} when a payment was signed and the request did not succeed: it may have settled, do not pay again (check balance)\n` +
-          "  preapproval = merchant TransferPreapproval setup for the transfer-factory (V3, 1-tx) path (--status to just check)."
-      );
-      process.exit(cmd ? 1 : 0);
+      return fail(`unknown command ${cmd}\n\n${USAGE}`);
   }
 }
 

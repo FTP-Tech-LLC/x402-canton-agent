@@ -10,6 +10,7 @@
  * Implementation: the agent-wallet relay signer (`makeRelaySigner`). Test stubs
  * use vi.fn().
  */
+import type { HashingSchemeVersion } from "@ftptech/x402-canton-core";
 
 export interface CantonSigner {
   /** Party this signer signs as. Same value the facilitator sees
@@ -56,5 +57,5 @@ export interface SignedTransferFactory {
   /** Base64 Ed25519 signature over `preparedTxHash`. Travels with the bytes. */
   signatureB64: string;
   /** Canton hashing scheme used for `preparedTxHash`. Defaults to V2. */
-  hashingSchemeVersion?: "HASHING_SCHEME_VERSION_V1" | "HASHING_SCHEME_VERSION_V2";
+  hashingSchemeVersion?: HashingSchemeVersion;
 }

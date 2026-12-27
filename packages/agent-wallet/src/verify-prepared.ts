@@ -162,7 +162,7 @@ export interface HashBindingOptions {
   /**
    * A function that recomputes the signing hash from the prepared-transaction
    * bytes EXACTLY as Canton's participant does on `execute`
-   * (HASHING_SCHEME_VERSION_V2), returning it base64-encoded. When supplied,
+   * (under the transaction's own hashing scheme), returning it base64-encoded. When supplied,
    * `assertHashBinding` requires `recomputeHash(prepared) === hash`
    * (constant-time) and throws otherwise — this is the real cryptographic
    * binding and the only thing that defeats a relay returning honest bytes with
@@ -305,7 +305,7 @@ export async function assertHashBinding(
       "bytes: no hash recomputation is available and trustRelayHash is not set. " +
       "Refusing to blind-sign a relay-supplied hash (Canton requires recomputing " +
       "the hash when the preparing participant is not trusted). Supply " +
-      "HashBindingOptions.recomputeHash with a participant-conformant V2 hash, or " +
+      "HashBindingOptions.recomputeHash with a participant-conformant hash, or " +
       "explicitly set trustRelayHash:true only with human-in-the-loop approval."
   );
 }

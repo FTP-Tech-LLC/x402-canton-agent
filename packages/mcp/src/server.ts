@@ -19,6 +19,7 @@ import {
   RelayClient,
   readSignerFromWallet,
   makePayingFetchForWallet,
+  resolveCrossChain,
   type AgentWallet,
 } from "@ftptech/canton-agent-wallet";
 import type { McpConfig } from "./config.js";
@@ -142,9 +143,10 @@ export function createServer(config: McpConfig): McpServer {
     catalog: createCatalogCache({ url: `${relayUrl}/discovery/resources` }),
     instrumentSymbols: createInstrumentSymbols({ url: `${relayUrl}/supported` }),
     ledger,
-    // The local switch is the npm release: `pay` offers `asset`, and USDCx
-    // payments run once the owner sets both USDCx caps.
+    // The local switch is the npm release: `pay` offers `asset`, and payments in
+    // USDCx and USDC run once the owner sets both USDCx caps.
     usdcx: true,
+    crossChain: resolveCrossChain(process.env, network),
   });
 
   return server;

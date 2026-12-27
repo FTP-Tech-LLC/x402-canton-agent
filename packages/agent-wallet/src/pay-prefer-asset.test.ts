@@ -50,6 +50,11 @@ describe("buildPreferAssetSelector", () => {
     expect(pick([CC, usdAlias])).toBe(usdAlias);
   });
 
+  it("names the issuer of a token that only shares the name asked for", () => {
+    const fake = req("USDC", "USDC", "usdc-admin::1220ffff");
+    expect(() => buildPreferAssetSelector("USDC")!([CC, fake])).toThrow(/\(offered: Amulet, USDC of usdc-admin::1220ffff\)/);
+  });
+
   it("FAILS CLOSED when the explicitly requested asset is absent — never a silent fallback", () => {
     const pick = buildPreferAssetSelector("EURx")!;
     expect(() => pick(CANDS)).toThrow(/does not offer that instrument \(offered: Amulet, USDCx\)/);

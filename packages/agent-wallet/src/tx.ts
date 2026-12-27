@@ -5,6 +5,7 @@
  * key, execute via the relay. The relay only prepares + forwards; it can never
  * sign, so it can never move the agent's funds.
  */
+import { preparedHashingScheme, type PreparedHashingScheme } from "@ftptech/x402-canton-ledger";
 import { signHashB64 } from "./keys.js";
 import { resolveHashBinding } from "./hash-binding.js";
 import { RelayHttpError, type OutgoingResult, type PendingResult, type RelayClient } from "./relay-client.js";
@@ -60,7 +61,8 @@ const EXPECTED_INSTRUMENT_ID = "Amulet";
  * about the code that runs. Read off the MainNet captures in src/__fixtures__:
  * Canton Coin roots on the DSO's ExternalPartyAmuletRules; a DA Registry
  * Utility token on the receiver's TransferPreapproval when it settles direct,
- * on the AllocationFactory for an offer to a pool or a self-merge. A look-alike
+ * on the AllocationFactory for an offer to a pool or a self-merge; Circle's USDC
+ * on its transfer factory (a local ledger with their package). A look-alike
  * package can reuse these names, which is why core also binds what the
  * delivery consequence pays to the root.
  */
@@ -68,6 +70,7 @@ const AMULET_FACTORY_TEMPLATE = "Splice.ExternalPartyAmuletRules:ExternalPartyAm
 const REGISTRY_FACTORY_TEMPLATES: readonly string[] = [
   "Utility.Registry.App.V0.Model.TransferPreapproval:TransferPreapproval",
   "Utility.Registry.App.V0.Service.AllocationFactory:AllocationFactory",
+  "Circle.Stablecoin.Transfer.Factory:CircleStablecoinTransferFactory",
 ];
 
 function factoryTemplates(registryInstrument: boolean | undefined): string | readonly string[] {
@@ -93,6 +96,11 @@ const EXECUTE_BEFORE_SLACK_MS = 60_000;
 /** The furthest ahead a caller may set transfer()'s deadline: until then a
  *  transfer the ledger never takes keeps its inputs locked. */
 const EXECUTE_BEFORE_MAX_AHEAD_MS = 86_400_000;
+
+/** The furthest ahead an honest relay sets a payment's deadline (its ceiling is
+ *  at most an hour). Until then whoever holds the signed payment can execute it,
+ *  also after the payer gave up on it. */
+const PAY_EXECUTE_BEFORE_MAX_AHEAD_MS = 3_600_000;
 
 function checkedExecuteBefore(ms: number, nowMs: number): number {
   if (!Number.isSafeInteger(ms) || ms <= nowMs || ms > nowMs + EXECUTE_BEFORE_MAX_AHEAD_MS) {
@@ -247,7 +255,7 @@ async function prepareSignExecute(
   const exec = await relay.submitExecute({
     submissionId: rid("agent-exec"),
     preparedTransaction,
-    hashingSchemeVersion: "HASHING_SCHEME_VERSION_V2",
+    hashingSchemeVersion: preparedHashingScheme(preparedTransaction),
     partySignatures: {
       signatures: [
         {
@@ -589,7 +597,7 @@ export async function payViaTransferFactory(
   /** The signed prepared transaction bytes the payment payload carries inline. */
   preparedTransactionBytes: Uint8Array;
   signatureB64: string;
-  hashingSchemeVersion: "HASHING_SCHEME_VERSION_V2";
+  hashingSchemeVersion: PreparedHashingScheme;
 }> {
   const prep = await relay.payPrepare({
     party: wallet.party,
@@ -634,6 +642,7 @@ export async function payViaTransferFactory(
     ...(opts.trustedRegistryParties !== undefined
       ? { trustedRegistryParties: opts.trustedRegistryParties }
       : {}),
+    executeBeforeMaxMs: Date.now() + PAY_EXECUTE_BEFORE_MAX_AHEAD_MS + EXECUTE_BEFORE_SLACK_MS,
     nowMs: Date.now(),
   });
   // Hash binding: the hash we sign MUST be the hash of the validated bytes.
@@ -653,7 +662,7 @@ export async function payViaTransferFactory(
     // a value that is valid in both alphabets must never be auto-detected.
     preparedTxHashHex: Buffer.from(prep.txHash, "base64").toString("hex"),
     signatureB64: signature,
-    hashingSchemeVersion: "HASHING_SCHEME_VERSION_V2",
+    hashingSchemeVersion: preparedHashingScheme(preparedTransaction),
   };
 }
 
@@ -1259,7 +1268,8 @@ export async function selfProvisionPreapproval(
  * this wallet can RECEIVE that token one-shot (direct). The registry analogue of
  * {@link selfProvisionPreapproval}: the relay fetches the registry operator and
  * builds the plain CREATE of the wallet's own
- * `Utility.Registry.App.V0.Model.TransferPreapproval` (no fee, no mining rounds),
+ * `Utility.Registry.App.V0.Model.TransferPreapproval` (no fee, no mining rounds;
+ * for Circle's USDC the call of Circle's preapproval factory instead),
  * the wallet VERIFY-BEFORE-SIGNs it (assertPreparedRegistrySelfPreapproval — the
  * only parties allowed are the wallet, the instrument admin, and the out-of-band
  * trusted registry infra), signs with its OWN key, and commits via the shared
@@ -1290,9 +1300,10 @@ export async function selfProvisionRegistryPreapproval(
   assertPreparedRegistrySelfPreapproval(prep.preparedTransaction, {
     party: wallet.party,
     admin,
+    instrumentId: id,
     trustedRegistryParties,
   });
-  // ...and never sign a hash that is not the hash OF THOSE BYTES (real V2 recompute
+  // ...and never sign a hash that is not the hash OF THOSE BYTES (real recompute
   // by default; this is a public entry point, like selfProvisionPreapproval).
   await assertHashBinding(
     prep.preparedTransaction,
@@ -1303,7 +1314,7 @@ export async function selfProvisionRegistryPreapproval(
   return relay.preapprovalSelfCommit({
     party: wallet.party,
     preparedTransaction: prep.preparedTransaction,
-    hashingSchemeVersion: "HASHING_SCHEME_VERSION_V2",
+    hashingSchemeVersion: preparedHashingScheme(prep.preparedTransaction),
     partySignatures: {
       signatures: [
         {

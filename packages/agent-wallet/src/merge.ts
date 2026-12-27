@@ -99,7 +99,7 @@ export interface MergeOptions {
    *  Small merges (≤20 planned batches) run without it, as before. */
   yes?: boolean;
   /** Hash-binding policy for the self-transfers; defaults to the env-resolved
-   *  binding (real V2 recompute unless CANTON_AGENT_TRUST_RELAY_HASH). */
+   *  binding (real recompute unless CANTON_AGENT_TRUST_RELAY_HASH). */
   hashBinding?: HashBindingOptions;
   /** Independently-trusted Amulet DSO (instrument admin) to pin on each transfer,
    *  exactly like `withdraw`. Defaults to CANTON_AGENT_DSO_PARTY / the network
@@ -218,8 +218,9 @@ const RELAY_BUSY_MAX_WAITS = 10;
  * undefined when the failure is anything else.
  *
  * A relay paces submissions facilitator-wide (a few a minute for one network)
- * and holds back Scan reads when Scan is busy, so a whale merge of tens of
- * batches meets a 429 by design. Both refusals come before anything is
+ * and holds back Scan reads when Scan is busy and requests to Circle's registry
+ * past its limits, so a whale merge of tens of batches meets a refusal by
+ * design. All of these come before anything is
  * submitted, so running the same batch again is safe: its inputs are untouched.
  * A read refused the same way did nothing either, and a read is safe to repeat.
  * Not a 503 that may have committed (outcomeUnknown): that is never re-run.
@@ -230,7 +231,8 @@ function relayBusyWaitSeconds(err: unknown): number | undefined {
     if (cur instanceof RelayHttpError) {
       if (cur.outcomeUnknown) return undefined;
       const shed =
-        cur.status === 503 && (cur.body as { error?: unknown } | undefined)?.error === "scan_busy";
+        cur.status === 503 &&
+        ["scan_busy", "registry_busy"].includes(String((cur.body as { error?: unknown } | undefined)?.error));
       if (cur.status !== 429 && !shed) return undefined;
       const s = cur.retryAfterSeconds ?? 60;
       return s <= RELAY_BUSY_MAX_WAIT_S ? s : undefined;

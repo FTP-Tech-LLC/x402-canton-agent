@@ -29,6 +29,13 @@ describe("explainRelayFailure names the lapsed payee preapproval", () => {
     expect(explainRelayFailure(REAL_BODY)!).toMatch(/nothing was charged/i);
   });
 
+  it("says what to do when the wallet holds too little", () => {
+    // The relay's answer to a new wallet's first payment.
+    expect(explainRelayFailure('{"error":"insufficient holdings","code":"insufficient_holdings"}')).toBe(
+      "the wallet holds too little of this token for the payment, so it was not signed and nothing was charged for it. Check the balance and fund the wallet, or pay with another token it holds."
+    );
+  });
+
   it("stays silent on failures it has no remedy for", () => {
     expect(explainRelayFailure('{"error":"insufficient holdings: balance 1 CC < amount 2 CC"}')).toBeUndefined();
     expect(explainRelayFailure("")).toBeUndefined();
